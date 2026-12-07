@@ -24,8 +24,10 @@ import { LAND_MASK_THRESHOLD, smoothstepRange } from './classifier';
 import {
   fastOrganicNoise2D,
   hash2D,
+  hash2DFloat,
   ridgedFbm2D,
   ridgedNoise2D,
+  smoothMax,
   valueNoise2D
 } from './noise';
 import {
@@ -39,6 +41,29 @@ import {
 export const BRUSH_TILE_SIZE_PX = 128;
 const BASE_ELEVATION_STEP = 16;
 const SMOOTH_KERNEL = [1, 2, 1, 2, 4, 2, 1, 2, 1] as const;
+
+function buildPowLut(exponent: number): Float32Array {
+  const lut = new Float32Array(257);
+  for (let i = 0; i <= 256; i += 1) {
+    lut[i] = Math.pow(i / 256, exponent);
+  }
+  return lut;
+}
+
+const POW_118_LUT = buildPowLut(1.18);
+const POW_124_LUT = buildPowLut(1.24);
+const POW_115_LUT = buildPowLut(1.15);
+const POW_072_LUT = buildPowLut(0.72);
+
+function lookupPowLut(lut: Float32Array, x: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const f = x * 256;
+  const idx = f | 0;
+  const frac = f - idx;
+  const a = lut[idx];
+  return a + (lut[idx + 1] - a) * frac;
+}
 
 function isElevationTool(tool: TerrainBrushTool): boolean {
   return (
@@ -89,6 +114,24 @@ interface CapturedTile {
   beforeHeight: Uint8Array;
   beforeCover: Uint8Array;
   workHeight: Float32Array | null;
+}
+
+interface RaisePeakNode {
+  x: number;
+  y: number;
+  radius: number;
+  invRadius: number;
+  maxBox: number;
+  maxBoxSq: number;
+  maxH: number;
+  heightSpan: number;
+  cosP1: number;
+  sinP1: number;
+  cosP2: number;
+  sinP2: number;
+  axisCos: number;
+  axisSin: number;
+  invAspect: number;
 }
 
 function getToolLabel(tool: TerrainBrushTool): string {
@@ -160,6 +203,14 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
   private plateauTargetHeight = 185;
   private smoothSnapshot = new Float32Array(0);
   private capturedTiles = new Map<number, CapturedTile>();
+  private strokeArcDoc = 0;
+  private nextPeakArcDoc = 0;
+  private strokePeakSeed = 0;
+  private prevStampDocX = 0;
+  private prevStampDocY = 0;
+  private stampDirX = 1;
+  private stampDirY = 0;
+  private raisePeaks: RaisePeakNode[] = [];
 
   isActive(): boolean {
     return this.active;
@@ -199,14 +250,29 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
     this.radiusDoc = diameterDoc * 0.5;
     this.intensity = clampNumber(Number.isFinite(params.intensity) ? params.intensity : 1, 0.05, 1.0);
     const isSmartNonElev = this.brushMode === 'smart' && !isElevationTool(this.tool);
-    this.stepDoc = Math.max(
-      1.2,
-      this.radiusDoc * (pNorm !== undefined ? 0.14 : isSmartNonElev ? 0.28 : 0.2)
-    );
+    if (this.tool === 'raise') {
+      this.stepDoc = Math.max(2.0, this.radiusDoc * (pNorm !== undefined ? 0.28 : 0.42));
+    } else {
+      this.stepDoc = Math.max(
+        1.2,
+        this.radiusDoc * (pNorm !== undefined ? 0.14 : isSmartNonElev ? 0.28 : 0.2)
+      );
+    }
     this.lastDocX = startDocX;
     this.lastDocY = startDocY;
     this.lastPressure = pNorm;
     this.distSinceLastStamp = 0;
+    this.strokeArcDoc = 0;
+    this.nextPeakArcDoc = 0;
+    this.prevStampDocX = startDocX;
+    this.prevStampDocY = startDocY;
+    this.stampDirX = 1;
+    this.stampDirY = 0;
+    this.strokePeakSeed =
+      ((doc.manifest.terrain.seed >>> 0) ^
+        Math.imul(Math.round(startDocX), 0x9e3779b1) ^
+        Math.imul(Math.round(startDocY), 0x85ebca77)) >>>
+      0;
     this.active = true;
 
     if (this.tool === 'flatten') {
@@ -250,6 +316,7 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
         pStart !== undefined && pEnd !== undefined
           ? pStart + (pEnd - pStart) * t
           : (pEnd ?? pStart);
+      this.strokeArcDoc += this.stepDoc;
       const stampDirty = this.stampAt(doc, sx, sy, pAtStamp);
       dirty = unionDirtyRects(dirty, stampDirty);
       stampedAny = true;
@@ -416,10 +483,214 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
     this.roughness = 0.65;
     this.flattenTargetHeight = 0;
     this.plateauTargetHeight = 185;
+    this.strokeArcDoc = 0;
+    this.nextPeakArcDoc = 0;
+    this.strokePeakSeed = 0;
+    this.prevStampDocX = 0;
+    this.prevStampDocY = 0;
+    this.stampDirX = 1;
+    this.stampDirY = 0;
+    this.raisePeaks = [];
     this.capturedTiles.clear();
     if (this.smoothSnapshot.length > 65536) {
       this.smoothSnapshot = new Float32Array(0);
     }
+  }
+
+  private createPeakNode(
+    px: number,
+    py: number,
+    peakRadius: number,
+    maxH: number,
+    salt: number
+  ): RaisePeakNode {
+    const p1 = hash2DFloat(this.strokePeakSeed, salt, 1) * Math.PI * 2;
+    const p2 = hash2DFloat(this.strokePeakSeed, salt, 2) * Math.PI * 2;
+    const axisAng = hash2DFloat(this.strokePeakSeed, salt, 3) * Math.PI * 2;
+    const aspect = 0.84 + hash2DFloat(this.strokePeakSeed, salt, 4) * 0.16;
+    const radius = Math.max(8, peakRadius);
+    const clampedMaxH = clampNumber(maxH, 120, 252);
+    const maxBox = radius * 1.35;
+    return {
+      x: px,
+      y: py,
+      radius,
+      invRadius: 1 / radius,
+      maxBox,
+      maxBoxSq: maxBox * maxBox,
+      maxH: clampedMaxH,
+      heightSpan: clampedMaxH - 38,
+      cosP1: Math.cos(p1),
+      sinP1: Math.sin(p1),
+      cosP2: Math.cos(p2),
+      sinP2: Math.sin(p2),
+      axisCos: Math.cos(axisAng),
+      axisSin: Math.sin(axisAng),
+      invAspect: 1 / aspect
+    };
+  }
+
+  private updateRaisePeaksForStamp(
+    cxDoc: number,
+    cyDoc: number,
+    radiusDoc: number,
+    outActivePeaks: RaisePeakNode[]
+  ): void {
+    const dxDrag = cxDoc - this.prevStampDocX;
+    const dyDrag = cyDoc - this.prevStampDocY;
+    const dragLen = Math.hypot(dxDrag, dyDrag);
+    if (dragLen > 1e-4) {
+      this.stampDirX = dxDrag / dragLen;
+      this.stampDirY = dyDrag / dragLen;
+    }
+
+    if (this.strokeArcDoc === 0 || this.strokeArcDoc >= this.nextPeakArcDoc) {
+      const perpX = -this.stampDirY;
+      const perpY = this.stampDirX;
+      const salt = this.raisePeaks.length + 1;
+
+      if (this.strokeArcDoc === 0) {
+        const jx = (hash2DFloat(this.strokePeakSeed, salt, 10) - 0.5) * 0.1 * radiusDoc;
+        const jy = (hash2DFloat(this.strokePeakSeed, salt, 11) - 0.5) * 0.1 * radiusDoc;
+        const maxH = 228 + hash2DFloat(this.strokePeakSeed, salt, 12) * 20;
+        const peakR = radiusDoc * (1.02 + hash2DFloat(this.strokePeakSeed, salt, 13) * 0.14);
+        this.raisePeaks.push(this.createPeakNode(cxDoc + jx, cyDoc + jy, peakR, maxH, salt));
+      } else {
+        const lat = (hash2DFloat(this.strokePeakSeed, salt, 14) - 0.5) * 0.28 * radiusDoc;
+        const maxH = 216 + hash2DFloat(this.strokePeakSeed, salt, 12) * 30;
+        const peakR = radiusDoc * (0.94 + hash2DFloat(this.strokePeakSeed, salt, 13) * 0.2);
+        this.raisePeaks.push(
+          this.createPeakNode(cxDoc + perpX * lat, cyDoc + perpY * lat, peakR, maxH, salt)
+        );
+      }
+
+      // Wide brush (>= 130 u diameter): organically cluster connected satellite peaks
+      if (radiusDoc >= 65) {
+        const satCount = radiusDoc >= 170 ? 4 : radiusDoc >= 110 ? 3 : 2;
+        const basePhase = hash2DFloat(this.strokePeakSeed, salt, 20) * Math.PI * 2;
+        const minClearSq = radiusDoc * 0.3 * (radiusDoc * 0.3);
+        for (let k = 0; k < satCount; k += 1) {
+          const satSalt = salt * 17 + k + 1;
+          const ang =
+            basePhase +
+            k * 2.39996323 +
+            (hash2DFloat(this.strokePeakSeed, satSalt, 21) - 0.5) * 0.45;
+          const dist = radiusDoc * (0.32 + hash2DFloat(this.strokePeakSeed, satSalt, 22) * 0.28);
+          const sx = cxDoc + Math.cos(ang) * dist;
+          const sy = cyDoc + Math.sin(ang) * dist;
+
+          let tooClose = false;
+          for (let ep = 0; ep < this.raisePeaks.length; ep += 1) {
+            const ex = this.raisePeaks[ep];
+            const edx = sx - ex.x;
+            const edy = sy - ex.y;
+            if (edx * edx + edy * edy < minClearSq) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+
+          const satMaxH = 194 + hash2DFloat(this.strokePeakSeed, satSalt, 23) * 40;
+          const satRad = radiusDoc * (0.68 + hash2DFloat(this.strokePeakSeed, satSalt, 24) * 0.18);
+          this.raisePeaks.push(this.createPeakNode(sx, sy, satRad, satMaxH, satSalt));
+        }
+      }
+
+      this.nextPeakArcDoc = this.strokeArcDoc + Math.max(24, radiusDoc * 0.65);
+    }
+
+    this.prevStampDocX = cxDoc;
+    this.prevStampDocY = cyDoc;
+
+    for (let i = 0; i < this.raisePeaks.length; i += 1) {
+      const p = this.raisePeaks[i];
+      const maxReach = radiusDoc + p.maxBox;
+      if (Math.abs(p.x - cxDoc) <= maxReach && Math.abs(p.y - cyDoc) <= maxReach) {
+        outActivePeaks.push(p);
+      }
+    }
+
+    // Cap per-stamp peak evaluation to the 5 closest peaks to keep wide strokes fast
+    if (outActivePeaks.length > 5) {
+      outActivePeaks.sort((a, b) => {
+        const da = (a.x - cxDoc) * (a.x - cxDoc) + (a.y - cyDoc) * (a.y - cyDoc);
+        const db = (b.x - cxDoc) * (b.x - cxDoc) + (b.y - cyDoc) * (b.y - cyDoc);
+        return da - db;
+      });
+      outActivePeaks.length = 5;
+    }
+  }
+
+  private evaluateRaiseLocalMax(
+    activePeaks: readonly RaisePeakNode[],
+    docX: number,
+    docY: number,
+    dxDoc: number,
+    dyDoc: number,
+    normDist: number,
+    radiusDoc: number,
+    invRadiusDoc: number,
+    peakSeed: number,
+    peakDetailSeed: number
+  ): number {
+    const crag = (valueNoise2D(peakDetailSeed, docX * 0.028, docY * 0.028) - 0.5) * 0.14;
+    let combinedPeakH = 34;
+
+    for (let pi = 0; pi < activePeaks.length; pi += 1) {
+      const p = activePeaks[pi];
+      const pdx = docX - p.x;
+      const pdy = docY - p.y;
+      if (Math.abs(pdx) >= p.maxBox || Math.abs(pdy) >= p.maxBox) continue;
+
+      const lx = pdx * p.axisCos + pdy * p.axisSin;
+      const ly = (-pdx * p.axisSin + pdy * p.axisCos) * p.invAspect;
+      const rSq = lx * lx + ly * ly;
+      if (rSq >= p.maxBoxSq) continue;
+
+      const r = Math.sqrt(rSq);
+      const rNorm = r * p.invRadius;
+      let dNorm = rNorm;
+      if (rNorm > 0.06) {
+        const invR = 1 / r;
+        const ux = lx * invR;
+        const uy = ly * invR;
+        const ux2 = ux * ux;
+        const uy2 = uy * uy;
+        const cos3 = 4 * ux2 * ux - 3 * ux;
+        const sin3 = 3 * uy - 4 * uy2 * uy;
+        const cos4 = 8 * ux2 * ux2 - 8 * ux2 + 1;
+        const sin4 = 4 * ux * uy * (ux2 - uy2);
+        const lobe3 = sin3 * p.cosP1 + cos3 * p.sinP1;
+        const lobe4 = cos4 * p.cosP2 + sin4 * p.sinP2;
+        const ridgeShape = (1 - Math.abs(lobe3)) * 0.68 + (1 - Math.abs(lobe4)) * 0.32;
+        const spurScale = smoothstepRange(0.06, 0.32, rNorm);
+        let effMul = 1 + (ridgeShape - 0.52) * 0.72 * spurScale + crag * spurScale;
+        if (effMul < 0.52) effMul = 0.52;
+        else if (effMul > 1.34) effMul = 1.34;
+        dNorm = rNorm / effMul;
+        if (dNorm > 1) dNorm = 1;
+      }
+      if (dNorm >= 1) continue;
+
+      const peakProfile = lookupPowLut(POW_118_LUT, 1 - dNorm);
+      const peakH = 38 + p.heightSpan * peakProfile;
+      combinedPeakH = combinedPeakH <= 38.01 ? peakH : smoothMax(combinedPeakH, peakH, 32);
+    }
+
+    let spineH: number;
+    if (this.strokeArcDoc > 0) {
+      const crestWarp =
+        (valueNoise2D(peakSeed, docX * 0.022, docY * 0.022) - 0.5) * 0.24 * radiusDoc;
+      const crestNoise = valueNoise2D(peakDetailSeed, docX * 0.018, docY * 0.018);
+      const perpDist = Math.abs(dxDoc * -this.stampDirY + dyDoc * this.stampDirX + crestWarp);
+      const alongDist = Math.abs(dxDoc * this.stampDirX + dyDoc * this.stampDirY);
+      const ridgeDist = Math.min(1, (perpDist * 1.15 + alongDist * 0.45) * invRadiusDoc);
+      spineH = 40 + (176 + crestNoise * 26) * lookupPowLut(POW_124_LUT, 1 - ridgeDist);
+    } else {
+      spineH = 38 + 152 * Math.pow(1 - normDist, 1.32);
+    }
+    return clampNumber(smoothMax(combinedPeakH, spineH, 34), 38, 252);
   }
 
   private sampleTargetHeightAtStart(doc: MapDocument, startDocX: number, startDocY: number): number {
@@ -647,11 +918,18 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
     const coverFreq = 3.1 / Math.max(24, radiusDoc);
     const shoreNearPx = Math.max(1, Math.round(2.5 / avgDocPerPx));
     const shoreBandPx = Math.max(3, Math.round(11.0 / avgDocPerPx));
-    const rFactor = 0.35 + roughness * 0.65;
-    const landCoreCutoff = 0.84 - roughness * 0.34;
-    const waterCoreCutoff = 0.84 - roughness * 0.32;
+    const isCityMap = doc.manifest.kind === 'city';
+    const effRoughness = isCityMap ? roughness * 0.28 : roughness;
+    const rFactor = 0.35 + effRoughness * 0.65;
+    const landCoreCutoff = 0.84 - effRoughness * 0.34;
+    const waterCoreCutoff = 0.84 - effRoughness * 0.32;
     const smartRelief = tool === 'land' && isSmart;
     const isSmartCover = targetCover !== null && isSmart;
+
+    const activePeaks: RaisePeakNode[] = [];
+    if (tool === 'raise') {
+      this.updateRaisePeaksForStamp(cxDoc, cyDoc, radiusDoc, activePeaks);
+    }
 
     let sMinX = 0;
     let sMinY = 0;
@@ -685,6 +963,7 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
             const dxDoc = docX - cxDoc;
             const distSq = dxDoc * dxDoc + dySq;
             if (distSq > reachRadiusSq) continue;
+            if (tool !== 'land' && tool !== 'water' && distSq > radiusSq) continue;
             if (!isSmart && distSq > radiusSq) continue;
 
             const distDoc = Math.sqrt(distSq);
@@ -727,11 +1006,12 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
                     docY * coastFreq * 2.9
                   );
                   const nCombined = warpVal * 0.72 + fineJagged * 0.28;
-                  const edgeOffset = (nCombined - 0.5) * roughness * 0.62;
+                  const edgeOffset = (nCombined - 0.5) * effRoughness * 0.62;
                   perturbedNorm = normDist + edgeOffset;
-                  const isletThreshold = 0.8 - 0.14 * roughness;
+                  const isletThreshold = 0.8 - 0.14 * effRoughness;
                   const inIslet =
-                    roughness > 0.22 &&
+                    !isCityMap &&
+                    effRoughness > 0.22 &&
                     normDist > 0.84 &&
                     normDist <= 1.32 &&
                     nCombined > isletThreshold;
@@ -801,7 +1081,7 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
                     docY * coastFreq * 2.9
                   );
                   const nCombined = warpVal * 0.72 + fineJagged * 0.28;
-                  const edgeOffset = (nCombined - 0.5) * roughness * 0.58;
+                  const edgeOffset = (nCombined - 0.5) * effRoughness * 0.58;
                   perturbedNorm = normDist + edgeOffset;
                 }
 
@@ -840,27 +1120,39 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
                 }
               }
             } else if (tool === 'raise') {
-              if (mask[idx] >= LAND_MASK_THRESHOLD && normDist <= 1) {
+              if (mask[idx] >= LAND_MASK_THRESHOLD) {
                 const localIdx = tileRow + px;
                 const work = tile.workHeight!;
                 const prevFloat = work[localIdx];
                 if (prevFloat >= 254.5) continue;
 
-                const radial = Math.pow(1 - normDist, 1.45);
-                const ridge = ridgedFbm2D(peakSeed, docX * ridgeFreq, docY * ridgeFreq, 3);
-                const spur = ridgedNoise2D(
-                  peakDetailSeed,
-                  docX * ridgeFreq * 2.3,
-                  docY * ridgeFreq * 2.3
+                const localMax = this.evaluateRaiseLocalMax(
+                  activePeaks,
+                  docX,
+                  docY,
+                  dxDoc,
+                  dyDoc,
+                  normDist,
+                  radiusDoc,
+                  invRadiusDoc,
+                  peakSeed,
+                  peakDetailSeed
                 );
-                const ridgeComb = ridge * 0.78 + spur * 0.22;
-                const localMax = 132 + 123 * Math.pow(ridgeComb, 0.92);
                 if (prevFloat < localMax) {
-                  const ridgeGain = 0.72 + 0.95 * ridgeComb;
-                  const headroom = (localMax - prevFloat) / Math.max(45, localMax - 90);
-                  const asymptote =
-                    prevFloat < 95 ? 1.0 : Math.pow(clampNumber(headroom, 0, 1), 0.72);
-                  const delta = BASE_ELEVATION_STEP * 1.38 * intensity * radial * ridgeGain * asymptote;
+                  const brushFalloff = lookupPowLut(POW_115_LUT, Math.max(0, 1 - normDist));
+                  const peakWeight = clampNumber((localMax - 34) / 215, 0, 1);
+                  const headroom = clampNumber(
+                    (localMax - prevFloat) / Math.max(52, localMax - 48),
+                    0,
+                    1
+                  );
+                  const delta =
+                    BASE_ELEVATION_STEP *
+                    1.68 *
+                    intensity *
+                    brushFalloff *
+                    (0.48 + 0.92 * peakWeight) *
+                    lookupPowLut(POW_072_LUT, headroom);
                   if (delta > 0) {
                     const nextFloat = Math.min(localMax, prevFloat + delta);
                     work[localIdx] = nextFloat;
@@ -1046,38 +1338,26 @@ export class TerrainStrokeSession implements ITerrainStrokeSession {
                       }
                     }
                   } else if (targetCover === COVER_FIELDS) {
-                    if (hVal > 205 || localSlope > 44) {
+                    if (hVal > 205 || localSlope > 48) {
                       allowCover = false;
                     } else if (!inClickCore) {
                       if (
-                        hVal > 175 ||
-                        localSlope > 28 ||
+                        hVal > 185 ||
+                        localSlope > 38 ||
                         (isImmediateShore && hVal < 40)
                       ) {
                         allowCover = false;
                       }
                     }
-                    if (allowCover && normDist > 0.34) {
-                      const wx =
-                        docX + (valueNoise2D(detailSeed, docX * 0.04, docY * 0.04) - 0.5) * 5;
-                      const wy =
-                        docY + (valueNoise2D((detailSeed + 19) >>> 0, docX * 0.04, docY * 0.04) - 0.5) * 5;
-                      const row = Math.floor(wy / 28);
-                      const rowShift = ((row & 1) === 1 ? 18 : 0);
-                      const col = Math.floor((wx + rowShift) / 36);
-                      const parcelCx = (col + 0.5) * 36 - rowShift;
-                      const parcelCy = (row + 0.5) * 28;
-                      const pDist = Math.hypot(parcelCx - cxDoc, parcelCy - cyDoc) * invRadiusDoc;
-                      const jitter = (hash2D(parcelSeed, col, row) / 4294967296 - 0.5) * 0.42 * rFactor;
-                      if (pDist + jitter > 0.88) {
+                    if (allowCover && normDist > 0.36) {
+                      const edgeN = fastOrganicNoise2D(
+                        coverSeed,
+                        docX * coverFreq * 0.95,
+                        docY * coverFreq * 0.95
+                      );
+                      const t = (normDist - 0.36) / 0.64;
+                      if (edgeN < 0.16 + t * (0.58 * rFactor + 0.16)) {
                         allowCover = false;
-                      }
-                    }
-                    if (allowCover && hVal > 95 && hVal <= 165) {
-                      const settled = Math.max(70, Math.round(hVal - (hVal - 70) * 0.18));
-                      if (settled !== hVal) {
-                        height[idx] = settled;
-                        modified = true;
                       }
                     }
                   } else if (targetCover === COVER_SAND) {

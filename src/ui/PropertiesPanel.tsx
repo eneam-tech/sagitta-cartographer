@@ -574,11 +574,17 @@ export function PropertiesPanel({
                 </div>
 
                 <p className="panel-hint">
-                  {brushMode === 'smart'
-                    ? activeTool === 'land'
-                      ? 'Scolpisce coste frastagliate con isolotti costieri e un rilievo naturale verso l’interno.'
-                      : 'Scava insenature naturali rispettando scogliere e versanti costieri esistenti.'
-                    : 'Pennello circolare classico con bordo netto e uniforme.'}
+                  {doc.manifest.kind === 'city'
+                    ? brushMode === 'smart'
+                      ? activeTool === 'land'
+                        ? 'Ricrea terreno edificabile e banchine in pietra con argini regolari.'
+                        : 'Scava fiumi cittadini, fossati e darsene portuali con banchine in pietra e linee d’acqua.'
+                      : 'Pennello circolare netto per bacini, canali e terrapieni.'
+                    : brushMode === 'smart'
+                      ? activeTool === 'land'
+                        ? 'Scolpisce coste frastagliate con isolotti costieri e un rilievo naturale verso l’interno.'
+                        : 'Scava insenature naturali rispettando scogliere e versanti costieri esistenti.'
+                      : 'Pennello circolare classico con bordo netto e uniforme.'}
                 </p>
 
                 {brushMode === 'smart' ? (

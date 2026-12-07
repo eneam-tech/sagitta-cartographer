@@ -30,10 +30,10 @@ import { cellJitter, hash2DBipolar, hash2D, hash2DFloat, valueNoise2D } from './
 import { ITerrainRenderer } from './types';
 
 const CHUNK_SIZE_PX = 256;
-const TREE_CELL_DOC = 9.2;
-const MAX_TREE_FOOTPRINT_DOC = 8.0;
-const PARCEL_W_DOC = 36;
-const PARCEL_H_DOC = 28;
+const TREE_CELL_DOC = 8.4;
+const MAX_TREE_FOOTPRINT_DOC = 9.0;
+const FIELD_CELL_DOC = 28;
+const COVER_FEATHER_DOC = 5.5;
 
 interface RgbColor {
   r: number;
@@ -276,7 +276,6 @@ export class TerrainRenderer implements ITerrainRenderer {
   };
   private readonly tmpFieldOut: FieldShadeOut = { r: 0, g: 0, b: 0, alpha: 0 };
   private readonly tmpPlainRgb: RgbColor = { r: 0, g: 0, b: 0 };
-  private readonly tmpMaterialRgb: RgbColor = { r: 0, g: 0, b: 0 };
   private readonly elevLut: ElevationLut = {
     low: new Float32Array(256),
     plain: new Float32Array(256),
@@ -562,15 +561,17 @@ export class TerrainRenderer implements ITerrainRenderer {
       return;
     }
 
-    const { padPx, treePadPx } = this.computeInfluencePadding(doc);
+    const { padPx, treePadPx, coverFeatherPx } = this.computeInfluencePadding(doc);
     let outPadPx: number;
     if ((dirtyChannels & TERRAIN_DIRTY_MASK) !== 0) {
-      outPadPx = padPx;
+      outPadPx = Math.max(padPx, coverFeatherPx);
     } else if ((dirtyChannels & TERRAIN_DIRTY_HEIGHT) !== 0) {
       const gradStepPx = computeGradientStepPx(doc.manifest.space, doc.terrain);
-      outPadPx = Math.max(gradStepPx + 1, treePadPx);
+      outPadPx = Math.max(gradStepPx + 1, treePadPx, coverFeatherPx);
     } else if ((dirtyChannels & TERRAIN_DIRTY_FOREST) !== 0) {
-      outPadPx = Math.max(1, treePadPx);
+      outPadPx = Math.max(1, treePadPx, coverFeatherPx);
+    } else if ((dirtyChannels & TERRAIN_DIRTY_COVER) !== 0) {
+      outPadPx = Math.max(1, coverFeatherPx);
     } else {
       outPadPx = 1;
     }
@@ -751,6 +752,7 @@ export class TerrainRenderer implements ITerrainRenderer {
     influenceDoc: number;
     padPx: number;
     treePadPx: number;
+    coverFeatherPx: number;
     maxTreeFootprintDoc: number;
   } {
     const { space } = doc.manifest;
@@ -761,12 +763,13 @@ export class TerrainRenderer implements ITerrainRenderer {
     const influenceDoc = Math.max(
       doc.theme.elevation.beachMaxCoastDistDoc + 3,
       doc.theme.coast.bathymetryOffsetDoc + 3,
-      14
+      doc.manifest.kind === 'city' ? 18 : 14
     );
     const maxTreeFootprintDoc = Math.max(MAX_TREE_FOOTPRINT_DOC, avgDocPerPx * 1.4);
     const padPx = Math.ceil(influenceDoc * maxPxPerDoc) + 2;
     const treePadPx = Math.ceil(maxTreeFootprintDoc * maxPxPerDoc) + 1;
-    return { influenceDoc, padPx, treePadPx, maxTreeFootprintDoc };
+    const coverFeatherPx = Math.max(1, Math.ceil(COVER_FEATHER_DOC * maxPxPerDoc) + 1);
+    return { influenceDoc, padPx, treePadPx, coverFeatherPx, maxTreeFootprintDoc };
   }
 
   private fillSeaRect(doc: MapDocument, rect: DirtyRectPx, sea: RgbColor): void {
@@ -1005,8 +1008,11 @@ export class TerrainRenderer implements ITerrainRenderer {
     const warpSeed = (seed ^ 0x777270) >>> 0;
     const terraceSeed = (seed ^ 0x746572) >>> 0;
     const cliffSeed = (seed ^ 0x636c69) >>> 0;
-    const forestFloorSeed = (seed ^ 0x464c52) >>> 0;
+    const coverEdgeSeed = (seed ^ 0x656467) >>> 0;
+    const coverFeatherRadiusPx = Math.min(8, Math.max(1, Math.round(COVER_FEATHER_DOC / avgDocPerPx)));
     const isWitcherSea = theme.id === 'regni-del-nord' && !isFlat;
+    const isCityMap = doc.manifest.kind === 'city' && !isFlat;
+    const cityRippleReachDoc = 16.5;
 
     const beachMaxCoastDistDoc = theme.elevation.beachMaxCoastDistDoc;
     const hasBlendWidth = theme.elevation.blendWidth > 0;
@@ -1054,13 +1060,14 @@ export class TerrainRenderer implements ITerrainRenderer {
         const distLandDoc = this.distLandBuf[distLRow + lx] * avgDocPerPx;
 
         // Fast deep-sea path
-        if (maskVal === 0 && distLandDoc > maxSeaGlowDoc) {
+        if (maskVal === 0 && distLandDoc > (isCityMap ? cityRippleReachDoc : maxSeaGlowDoc)) {
           const off = idx * 4;
-          if (isWitcherSea) {
+          if (isWitcherSea || isCityMap) {
             const docX = (px + 0.5) * docPerPxX;
             const wash =
-              (valueNoise2D(seaSeed, docX * 0.0085, docY * 0.0085) - 0.5) * 24 +
-              hash2DBipolar(microSeed, Math.floor(docX), Math.floor(docY)) * 3.0;
+              (valueNoise2D(seaSeed, docX * (isCityMap ? 0.015 : 0.0085), docY * (isCityMap ? 0.015 : 0.0085)) - 0.5) *
+                (isCityMap ? 12 : 24) +
+              hash2DBipolar(microSeed, Math.floor(docX), Math.floor(docY)) * (isCityMap ? 2.2 : 3.0);
             rgba[off] = clampByte(seaR + wash);
             rgba[off + 1] = clampByte(seaG + wash * 0.92);
             rgba[off + 2] = clampByte(seaB + wash * 0.85);
@@ -1080,16 +1087,44 @@ export class TerrainRenderer implements ITerrainRenderer {
         let sr = seaR;
         let sg = seaG;
         let sb = seaB;
-        if (isWitcherSea) {
+        if (isWitcherSea || isCityMap) {
           const wash =
-            (valueNoise2D(seaSeed, docX * 0.0085, docY * 0.0085) - 0.5) * 24 +
-            hash2DBipolar(microSeed, Math.floor(docX), Math.floor(docY)) * 3.0;
+            (valueNoise2D(seaSeed, docX * (isCityMap ? 0.015 : 0.0085), docY * (isCityMap ? 0.015 : 0.0085)) - 0.5) *
+              (isCityMap ? 12 : 24) +
+            hash2DBipolar(microSeed, Math.floor(docX), Math.floor(docY)) * (isCityMap ? 2.2 : 3.0);
           sr += wash;
           sg += wash * 0.92;
           sb += wash * 0.85;
         }
 
-        if (maskVal < 255 && distLandDoc <= maxSeaGlowDoc) {
+        if (isCityMap && maskVal < 255 && distLandDoc <= cityRippleReachDoc) {
+          // Urban harbor/river water: shallow quay wash + embankment cast shadow + engraved cartographic water ripples
+          const shallowT = 1 - smoothstepRange(0, 14.0, distLandDoc);
+          if (shallowT > 0) {
+            const st = shallowT * 0.62;
+            sr += (palette.seaShallow.r - sr) * st;
+            sg += (palette.seaShallow.g - sg) * st;
+            sb += (palette.seaShallow.b - sb) * st;
+          }
+
+          if (distLandDoc <= 6.2) {
+            const quayShadowT = (1 - smoothstepRange(0, 6.2, distLandDoc)) * 0.34;
+            sr += (palette.ink.r - sr) * quayShadowT;
+            sg += (palette.ink.g - sg) * quayShadowT;
+            sb += (palette.ink.b - sb) * quayShadowT;
+          }
+
+          const rippleLineW = Math.max(0.7, avgDocPerPx * 0.85);
+          const r1 = 1 - smoothstepRange(0, rippleLineW, Math.abs(distLandDoc - 3.6));
+          const r2 = 1 - smoothstepRange(0, rippleLineW, Math.abs(distLandDoc - 8.4));
+          const r3 = 1 - smoothstepRange(0, rippleLineW, Math.abs(distLandDoc - 13.8));
+          const rippleAlpha = Math.max(r1 * 0.34, r2 * 0.24, r3 * 0.14);
+          if (rippleAlpha > 0) {
+            sr += (palette.seaBathymetry.r - sr) * rippleAlpha;
+            sg += (palette.seaBathymetry.g - sg) * rippleAlpha;
+            sb += (palette.seaBathymetry.b - sb) * rippleAlpha;
+          }
+        } else if (maskVal < 255 && distLandDoc <= maxSeaGlowDoc) {
           const shallowT = 1 - smoothstepRange(0, bathyOffsetDoc * 1.1, distLandDoc);
           if (shallowT > 0) {
             const st = shallowT * 0.85;
@@ -1135,6 +1170,19 @@ export class TerrainRenderer implements ITerrainRenderer {
 
             if (maskVal >= LAND_MASK_THRESHOLD) {
               if (cVal === COVER_FIELDS) {
+                const edgeAlpha = computeCoverEdgeAlpha(
+                  cover,
+                  mask,
+                  widthPx,
+                  heightPx,
+                  px,
+                  py,
+                  cVal,
+                  docX,
+                  docY,
+                  coverFeatherRadiusPx,
+                  coverEdgeSeed
+                );
                 evaluatePlainFieldsInto(
                   docX,
                   docY,
@@ -1143,9 +1191,10 @@ export class TerrainRenderer implements ITerrainRenderer {
                   palette,
                   this.tmpPlainRgb
                 );
-                lr += (this.tmpPlainRgb.r - lr) * 0.86;
-                lg += (this.tmpPlainRgb.g - lg) * 0.86;
-                lb += (this.tmpPlainRgb.b - lb) * 0.86;
+                const fa = 0.78 * edgeAlpha;
+                lr += (this.tmpPlainRgb.r - lr) * fa;
+                lg += (this.tmpPlainRgb.g - lg) * fa;
+                lb += (this.tmpPlainRgb.b - lb) * fa;
               } else if (
                 evaluateSurfaceCoverInto(
                   cVal,
@@ -1157,12 +1206,29 @@ export class TerrainRenderer implements ITerrainRenderer {
                   0,
                   seed,
                   palette,
-                  this.tmpMaterialRgb
+                  this.tmpFieldOut
                 )
               ) {
-                lr = this.tmpMaterialRgb.r;
-                lg = this.tmpMaterialRgb.g;
-                lb = this.tmpMaterialRgb.b;
+                const edgeAlpha =
+                  cVal === COVER_BRICK
+                    ? 1
+                    : computeCoverEdgeAlpha(
+                        cover,
+                        mask,
+                        widthPx,
+                        heightPx,
+                        px,
+                        py,
+                        cVal,
+                        docX,
+                        docY,
+                        coverFeatherRadiusPx,
+                        coverEdgeSeed
+                      );
+                const ma = this.tmpFieldOut.alpha * edgeAlpha;
+                lr += (this.tmpFieldOut.r - lr) * ma;
+                lg += (this.tmpFieldOut.g - lg) * ma;
+                lb += (this.tmpFieldOut.b - lb) * ma;
               }
             }
           } else {
@@ -1172,7 +1238,7 @@ export class TerrainRenderer implements ITerrainRenderer {
             const wHill = lutHill[hVal];
             const wMtn = lutMtn[hVal];
 
-            if (lowW > 0 && distWaterDoc <= maxBeachCheckDoc) {
+            if (!isCityMap && lowW > 0 && distWaterDoc <= maxBeachCheckDoc) {
               const coastalFactor = hasBlendWidth
                 ? beachMaxCoastDistDoc <= 0
                   ? 0
@@ -1243,7 +1309,10 @@ export class TerrainRenderer implements ITerrainRenderer {
               const lightDot = (gx + gy) * 0.7071;
               shade = Math.tanh(lightDot * 0.28);
 
-              const reliefStrength = 0.3 + 0.46 * wHill + 0.68 * wMtn;
+              // Suppress 8-bit height quantization stepping ("ridges") on flat/gently rolling plains
+              const gradMagRaw = Math.abs(dxRaw) + Math.abs(dyRaw);
+              const quantFade = wHill + wMtn > 0.25 ? 1 : smoothstepRange(4.5, 11.0, gradMagRaw);
+              const reliefStrength = 0.10 * quantFade + 0.56 * wHill + 0.84 * wMtn;
               if (shade > 0) {
                 const litT = shade * reliefStrength * 0.46;
                 lr += (palette.mountainCrest.r - lr) * litT;
@@ -1265,6 +1334,45 @@ export class TerrainRenderer implements ITerrainRenderer {
                   lb += (palette.ink.b - lb) * inkT;
                 }
               }
+
+              // Ridge-spine catchlight & concave valley/col shading for chiseled peaks
+              if (wHill + wMtn > 0.15) {
+                const curv = hVal - (h10 + h12 + h01 + h21) * 0.25;
+                const ridgeReliefW = wHill * 0.45 + wMtn;
+                if (curv > 0.8 && hVal > 115) {
+                  const ridgeCatch = Math.min(
+                    0.42,
+                    ((curv - 0.8) / 14) * ridgeReliefW * smoothstepRange(115, 200, hVal)
+                  );
+                  lr += (palette.mountainCrest.r - lr) * ridgeCatch;
+                  lg += (palette.mountainCrest.g - lg) * ridgeCatch;
+                  lb += (palette.mountainCrest.b - lb) * ridgeCatch;
+                } else if (curv < -0.8) {
+                  const valleyShade = Math.min(0.32, ((-curv - 0.8) / 14) * ridgeReliefW);
+                  lr += (palette.stone.r - lr) * valleyShade;
+                  lg += (palette.stone.g - lg) * valleyShade;
+                  lb += (palette.stone.b - lb) * valleyShade;
+                }
+              }
+
+              // Subtle hand-engraved slope hachures on steep shaded mountain flanks
+              if (wMtn > 0.18 && slope > 0.72 && shade < -0.15) {
+                const hachCoord =
+                  (docX * 0.65 - docY * 0.76) * 1.45 +
+                  valueNoise2D(cliffSeed, docX * 0.12, docY * 0.12) * 3.0;
+                const hachLine = Math.pow(0.5 + 0.5 * Math.sin(hachCoord), 4.0);
+                const hachT =
+                  hachLine *
+                  smoothstepRange(0.72, 1.8, slope) *
+                  smoothstepRange(-0.15, -0.55, shade) *
+                  wMtn *
+                  0.28;
+                if (hachT > 0.01) {
+                  lr += (palette.ink.r - lr) * hachT;
+                  lg += (palette.ink.g - lg) * hachT;
+                  lb += (palette.ink.b - lb) * hachT;
+                }
+              }
             }
 
             // Illuminated mountain ridges and crests
@@ -1280,19 +1388,8 @@ export class TerrainRenderer implements ITerrainRenderer {
 
             let handledSurfaceCover = false;
             if (maskVal >= LAND_MASK_THRESHOLD) {
-              if (cVal === COVER_FOREST) {
-                // Lush woodland understory ensures forest strokes are visibly distinct even on coasts/slopes
-                const floorVar = valueNoise2D(forestFloorSeed, docX * 0.08, docY * 0.08);
-                const floorT = (0.34 + 0.14 * floorVar) * (1 - smoothstepRange(205, 242, hVal) * 0.55);
-                const mul = 1 + shade * 0.16;
-                const ur = (palette.forestShadow.r * 0.55 + palette.forest.r * 0.45) * mul;
-                const ug = (palette.forestShadow.g * 0.55 + palette.forest.g * 0.45) * mul;
-                const ub = (palette.forestShadow.b * 0.55 + palette.forest.b * 0.45) * mul;
-                lr += (ur - lr) * floorT;
-                lg += (ug - lg) * floorT;
-                lb += (ub - lb) * floorT;
-              } else if (cVal === COVER_FIELDS) {
-                // Contextual fields cover (plain parcels, hill contour furrows, mountain terraces)
+              if (cVal === COVER_FIELDS) {
+                // Contextual fields cover (Voronoi plots, hill contour furrows, mountain terraces)
                 const w = this.tmpWeights;
                 w.beach = wBeach;
                 w.plain = wPlain;
@@ -1312,15 +1409,31 @@ export class TerrainRenderer implements ITerrainRenderer {
                   this.tmpPlainRgb,
                   this.tmpFieldOut
                 );
-                const fieldAlpha = this.tmpFieldOut.alpha;
-                if (fieldAlpha > 0) {
-                  const shadeMul = 1 + shade * 0.12;
-                  const fr = this.tmpFieldOut.r * shadeMul;
-                  const fg = this.tmpFieldOut.g * shadeMul;
-                  const fb = this.tmpFieldOut.b * shadeMul;
-                  lr += (fr - lr) * fieldAlpha;
-                  lg += (fg - lg) * fieldAlpha;
-                  lb += (fb - lb) * fieldAlpha;
+                const fieldBaseAlpha = this.tmpFieldOut.alpha;
+                if (fieldBaseAlpha > 0) {
+                  const edgeAlpha = computeCoverEdgeAlpha(
+                    cover,
+                    mask,
+                    widthPx,
+                    heightPx,
+                    px,
+                    py,
+                    cVal,
+                    docX,
+                    docY,
+                    coverFeatherRadiusPx,
+                    coverEdgeSeed
+                  );
+                  const fieldAlpha = fieldBaseAlpha * edgeAlpha;
+                  if (fieldAlpha > 0) {
+                    const shadeMul = 1 + shade * 0.12;
+                    const fr = this.tmpFieldOut.r * shadeMul;
+                    const fg = this.tmpFieldOut.g * shadeMul;
+                    const fb = this.tmpFieldOut.b * shadeMul;
+                    lr += (fr - lr) * fieldAlpha;
+                    lg += (fg - lg) * fieldAlpha;
+                    lb += (fb - lb) * fieldAlpha;
+                  }
                 }
               } else if (
                 evaluateSurfaceCoverInto(
@@ -1333,37 +1446,54 @@ export class TerrainRenderer implements ITerrainRenderer {
                   shade,
                   seed,
                   palette,
-                  this.tmpMaterialRgb
+                  this.tmpFieldOut
                 )
               ) {
-                const matR = this.tmpMaterialRgb.r;
-                const matG = this.tmpMaterialRgb.g;
-                const matB = this.tmpMaterialRgb.b;
-                // Soft painterly feathering at boundary with different land cover
-                let borderBlend = 0;
-                if (cVal !== COVER_BRICK) {
-                  const xLeft = px > 0 ? px - 1 : 0;
-                  const xRight = px + 1 < widthPx ? px + 1 : widthPx - 1;
-                  const yUp = py > 0 ? py - 1 : 0;
-                  const yDown = py + 1 < heightPx ? py + 1 : heightPx - 1;
-                  const hasDiffNeighbor =
-                    (mask[docRow + xLeft] >= LAND_MASK_THRESHOLD && cover[docRow + xLeft] !== cVal) ||
-                    (mask[docRow + xRight] >= LAND_MASK_THRESHOLD && cover[docRow + xRight] !== cVal) ||
-                    (mask[yUp * widthPx + px] >= LAND_MASK_THRESHOLD && cover[yUp * widthPx + px] !== cVal) ||
-                    (mask[yDown * widthPx + px] >= LAND_MASK_THRESHOLD && cover[yDown * widthPx + px] !== cVal);
-                  if (hasDiffNeighbor) {
-                    borderBlend = 0.24 + 0.18 * (1 - valueNoise2D((microSeed ^ 0x65) >>> 0, docX * 0.2, docY * 0.2));
-                  }
+                let matR = this.tmpFieldOut.r;
+                let matG = this.tmpFieldOut.g;
+                let matB = this.tmpFieldOut.b;
+                const edgeAlpha =
+                  cVal === COVER_BRICK
+                    ? 1
+                    : computeCoverEdgeAlpha(
+                        cover,
+                        mask,
+                        widthPx,
+                        heightPx,
+                        px,
+                        py,
+                        cVal,
+                        docX,
+                        docY,
+                        coverFeatherRadiusPx,
+                        coverEdgeSeed
+                      );
+                if (cVal === COVER_LAVA && edgeAlpha < 0.72) {
+                  const coolT = smoothstepRange(0.72, 0.25, edgeAlpha) * 0.72;
+                  matR += (palette.rockShadow.r - matR) * coolT;
+                  matG += (palette.rockShadow.g - matG) * coolT;
+                  matB += (palette.rockShadow.b - matB) * coolT;
                 }
-                lr = matR + (lr - matR) * borderBlend;
-                lg = matG + (lg - matG) * borderBlend;
-                lb = matB + (lb - matB) * borderBlend;
-                handledSurfaceCover = true;
+                const mixAlpha = this.tmpFieldOut.alpha * edgeAlpha;
+                lr += (matR - lr) * mixAlpha;
+                lg += (matG - lg) * mixAlpha;
+                lb += (matB - lb) * mixAlpha;
+                handledSurfaceCover = mixAlpha > 0.65;
               }
             }
 
-            // Coastal cliff detection & rocky headland rendering
-            if (
+            // Urban stone quay / embankment along waterfronts, or coastal cliffs on continent maps
+            if (isCityMap && maskVal >= LAND_MASK_THRESHOLD && distWaterDoc <= 5.2 && cVal !== COVER_BRICK) {
+              const quayT = (1 - smoothstepRange(2.4, 5.2, distWaterDoc)) * 0.82;
+              const blockMod = (Math.floor((docX + docY) / 9.5) & 1) === 0 ? 5 : -5;
+              const qr = palette.stone.r * 0.65 + palette.land.r * 0.35 + blockMod;
+              const qg = palette.stone.g * 0.65 + palette.land.g * 0.35 + blockMod;
+              const qb = palette.stone.b * 0.65 + palette.land.b * 0.35 + blockMod;
+              lr += (qr - lr) * quayT;
+              lg += (qg - lg) * quayT;
+              lb += (qb - lb) * quayT;
+            } else if (
+              !isCityMap &&
               !handledSurfaceCover &&
               (cVal === COVER_NATURAL || cVal === COVER_FOREST || cVal === COVER_FIELDS) &&
               distWaterDoc <= 5.5 &&
@@ -1519,33 +1649,35 @@ export class TerrainRenderer implements ITerrainRenderer {
         let density: number;
         let radiusDoc: number;
         let darkTint = 0;
+        let isConifer = false;
 
         const glade = valueNoise2D(gladeSeed, cxDoc * 0.032, cyDoc * 0.032);
 
         if (isFlat) {
-          density = 0.78 * (0.64 + 0.36 * glade);
-          radiusDoc = 4.2 + j.r * 1.5;
+          density = 0.84 * (0.64 + 0.36 * glade);
+          radiusDoc = 4.3 + j.r * 1.5;
         } else {
           const w = this.tmpWeights;
           classifyLandWeightsInto(cHeight, distWaterDoc, theme, w);
 
           const beachAllowed = distWaterDoc < 1.1 ? 0 : 0.48;
-          const mountainAllowed = cHeight > 236 ? 0 : 0.34;
+          const mountainAllowed = cHeight > 236 ? 0 : 0.38;
 
           density =
-            (w.plain * 0.90 +
-              w.hill * 0.68 +
+            (w.plain * 0.94 +
+              w.hill * 0.74 +
               w.mountain * mountainAllowed +
               w.beach * beachAllowed) *
-            (0.62 + 0.38 * glade);
+            (0.64 + 0.36 * glade);
 
           radiusDoc =
-            w.plain * (4.1 + j.r * 1.6) +
-            w.hill * (3.4 + j.r * 1.3) +
-            w.mountain * (2.6 + j.r * 1.0) +
-            w.beach * (2.5 + j.r * 1.1);
+            w.plain * (4.2 + j.r * 1.5) +
+            w.hill * (3.6 + j.r * 1.3) +
+            w.mountain * (2.8 + j.r * 1.0) +
+            w.beach * (2.6 + j.r * 1.1);
 
           darkTint = w.mountain * 0.25 + w.hill * 0.08;
+          isConifer = w.mountain > 0.35 || (w.hill > 0.4 && j.r > 0.55);
         }
 
         if (j.v >= density) {
@@ -1555,8 +1687,8 @@ export class TerrainRenderer implements ITerrainRenderer {
         const effRadiusDoc = Math.max(radiusDoc, avgDocPerPx * 0.8);
         const rxPx = effRadiusDoc / docPerPxX;
         const ryPx = effRadiusDoc / docPerPxY;
-        const shOffDoc = Math.min(1.4, effRadiusDoc * 0.28);
-        const maxExtentDoc = effRadiusDoc * 1.15 + shOffDoc;
+        const shOffDoc = Math.min(1.45, effRadiusDoc * 0.28);
+        const maxExtentDoc = effRadiusDoc * 1.28 + shOffDoc;
 
         const pMinX = Math.max(ox0, Math.floor((cxDoc - maxExtentDoc) / docPerPxX));
         const pMaxX = Math.min(ox1, Math.ceil((cxDoc + maxExtentDoc) / docPerPxX));
@@ -1565,10 +1697,10 @@ export class TerrainRenderer implements ITerrainRenderer {
 
         if (pMinX > pMaxX || pMinY > pMaxY) continue;
 
-        const treeToneShift = (j.dx - 0.5) * 14 - darkTint * 16;
-        const crownR = palette.forest.r + treeToneShift;
-        const crownG = palette.forest.g + treeToneShift * 0.9;
-        const crownB = palette.forest.b + treeToneShift * 0.7;
+        const treeToneShift = (j.dx - 0.5) * 16 - darkTint * 14;
+        const crownR = palette.forest.r * (isConifer ? 0.88 : 1) + treeToneShift;
+        const crownG = palette.forest.g * (isConifer ? 0.95 : 1) + treeToneShift * 0.9;
+        const crownB = palette.forest.b * (isConifer ? 0.92 : 1) + treeToneShift * 0.7;
 
         const shR = palette.forestShadow.r - darkTint * 10;
         const shG = palette.forestShadow.g - darkTint * 10;
@@ -1581,9 +1713,10 @@ export class TerrainRenderer implements ITerrainRenderer {
         const cosP2 = Math.cos(lobePhase2);
         const sinP2 = Math.sin(lobePhase2);
         const canModulateLobes = rxPx >= 2.0 && ryPx >= 2.0;
-        const maxCrownR = effRadiusDoc * 1.15;
+        const drawTrunk = rxPx >= 2.2;
+        const maxCrownR = effRadiusDoc * 1.24;
         const maxCrownRSq = maxCrownR * maxCrownR;
-        const maxShadowR = effRadiusDoc * 0.95;
+        const maxShadowR = effRadiusDoc * 0.92;
         const maxShadowRSq = maxShadowR * maxShadowR;
 
         for (let py = pMinY; py <= pMaxY; py += 1) {
@@ -1596,7 +1729,7 @@ export class TerrainRenderer implements ITerrainRenderer {
 
           for (let px = pMinX; px <= pMaxX; px += 1) {
             const idx = docRow + px;
-            if (mask[idx] < LAND_MASK_THRESHOLD || cover[idx] !== COVER_FOREST) {
+            if (mask[idx] < LAND_MASK_THRESHOLD) {
               continue;
             }
 
@@ -1615,17 +1748,74 @@ export class TerrainRenderer implements ITerrainRenderer {
             let g = rgba[off + 1];
             let b = rgba[off + 2];
 
-            // SE ground shadow beneath canopy
+            // SE ground shadow beneath canopy directly on natural terrain
             if (sDistSq < maxShadowRSq) {
               const sDist = Math.sqrt(sDistSq);
-              const sAlpha = (1 - smoothstepRange(effRadiusDoc * 0.45, maxShadowR, sDist)) * 0.22;
+              const sAlpha = (1 - smoothstepRange(effRadiusDoc * 0.42, maxShadowR, sDist)) * 0.24;
               r += (shR - r) * sAlpha;
               g += (shG - g) * sAlpha;
               b += (shB - b) * sAlpha;
             }
 
-            // Canopy body
-            if (distSq <= maxCrownRSq) {
+            // Tiny trunk tick beneath southern rim of tree
+            if (
+              drawTrunk &&
+              Math.abs(dx) <= effRadiusDoc * 0.16 &&
+              dy >= effRadiusDoc * 0.62 &&
+              dy <= effRadiusDoc * 1.08
+            ) {
+              const trunkR = (palette.ink.r * 0.65 + palette.stone.r * 0.35);
+              const trunkG = (palette.ink.g * 0.65 + palette.stone.g * 0.35);
+              const trunkB = (palette.ink.b * 0.65 + palette.stone.b * 0.35);
+              r += (trunkR - r) * 0.72;
+              g += (trunkG - g) * 0.72;
+              b += (trunkB - b) * 0.72;
+            }
+
+            // Canopy body: pointed alpine conifer vs multi-lobed broadleaf tree
+            if (isConifer) {
+              const yNorm = (dy + effRadiusDoc * 1.2) / (effRadiusDoc * 1.9);
+              if (yNorm >= 0 && yNorm <= 1.0) {
+                const tierCycle = (yNorm * 3.0) % 1;
+                const tierWave = 1 + 0.18 * (1 - Math.abs(tierCycle * 2 - 1));
+                const halfW = Math.max(
+                  avgDocPerPx * 0.45,
+                  effRadiusDoc * 0.84 * Math.pow(yNorm, 0.76) * tierWave
+                );
+                const xNorm = Math.abs(dx) / halfW;
+                if (xNorm <= 1.0) {
+                  const alphaX = 1 - smoothstepRange(0.7, 1.0, xNorm);
+                  const alphaY = 1 - smoothstepRange(0.86, 1.0, yNorm);
+                  const alpha = alphaX * alphaY;
+                  let tr = crownR;
+                  let tg = crownG;
+                  let tb = crownB;
+
+                  if (dx < 0) {
+                    const lit = Math.min(1, (-dx / halfW) * 0.75 + (1 - yNorm) * 0.25) * 15;
+                    tr += lit * 0.85;
+                    tg += lit;
+                    tb += lit * 0.65;
+                  } else {
+                    const shT = Math.min(0.78, (dx / halfW) * 0.68 + 0.14);
+                    tr += (shR - tr) * shT;
+                    tg += (shG - tg) * shT;
+                    tb += (shB - tb) * shT;
+                  }
+
+                  if (xNorm > 0.68 && dx > 0) {
+                    const rimT = smoothstepRange(0.68, 0.98, xNorm) * 0.32;
+                    tr += (palette.ink.r - tr) * rimT;
+                    tg += (palette.ink.g - tg) * rimT;
+                    tb += (palette.ink.b - tb) * rimT;
+                  }
+
+                  r += (tr - r) * alpha;
+                  g += (tg - g) * alpha;
+                  b += (tb - b) * alpha;
+                }
+              }
+            } else if (distSq <= maxCrownRSq) {
               const dist = Math.sqrt(distSq);
               let localR = effRadiusDoc;
               if (canModulateLobes && dist > 1e-4) {
@@ -1640,33 +1830,33 @@ export class TerrainRenderer implements ITerrainRenderer {
                 const sin5 = (16 * uy2 * uy2 - 20 * uy2 + 5) * uy;
                 const lobe3 = sin3 * cosP1 + cos3 * sinP1;
                 const lobe5 = cos5 * cosP2 + sin5 * sinP2;
-                localR *= 1 + 0.09 * lobe3 + 0.05 * lobe5;
+                localR *= 1 + 0.10 * lobe3 + 0.05 * lobe5;
               }
 
               const rNorm = dist / localR;
               if (rNorm <= 1.0) {
-                const alpha = 1 - smoothstepRange(0.78, 1.0, rNorm);
+                const alpha = 1 - smoothstepRange(0.76, 1.0, rNorm);
                 const nwDot = (-dx - dy) / (localR * 1.414);
 
                 let tr = crownR;
                 let tg = crownG;
                 let tb = crownB;
 
-                if (nwDot > 0.1) {
-                  const hi = smoothstepRange(0.1, 0.85, nwDot) * 16;
+                if (nwDot > 0.08) {
+                  const hi = smoothstepRange(0.08, 0.85, nwDot) * 18;
                   tr += hi * 0.9;
                   tg += hi;
                   tb += hi * 0.65;
                 } else if (nwDot < 0) {
-                  const shT = smoothstepRange(0, -0.75, nwDot) * 0.78;
+                  const shT = smoothstepRange(0, -0.75, nwDot) * 0.80;
                   tr += (shR - tr) * shT;
                   tg += (shG - tg) * shT;
                   tb += (shB - tb) * shT;
                 }
 
                 // Subtle ink contour on SE lower rim of canopy
-                if (rNorm > 0.7 && nwDot < 0.15) {
-                  const rimT = smoothstepRange(0.7, 0.96, rNorm) * 0.28;
+                if (rNorm > 0.68 && nwDot < 0.16) {
+                  const rimT = smoothstepRange(0.68, 0.96, rNorm) * 0.30;
                   tr += (palette.ink.r - tr) * rimT;
                   tg += (palette.ink.g - tg) * rimT;
                   tb += (palette.ink.b - tb) * rimT;
@@ -1688,8 +1878,75 @@ export class TerrainRenderer implements ITerrainRenderer {
   }
 }
 
-const PARCEL_COS = [1, Math.SQRT1_2, 0, -Math.SQRT1_2];
-const PARCEL_SIN = [0, Math.SQRT1_2, 1, Math.SQRT1_2];
+function isMatchingCoverAt(
+  cover: Uint8Array,
+  mask: Uint8Array,
+  widthPx: number,
+  heightPx: number,
+  tx: number,
+  ty: number,
+  cVal: number
+): number {
+  const cx = tx < 0 ? 0 : tx >= widthPx ? widthPx - 1 : tx;
+  const cy = ty < 0 ? 0 : ty >= heightPx ? heightPx - 1 : ty;
+  const tIdx = cy * widthPx + cx;
+  if (mask[tIdx] < LAND_MASK_THRESHOLD) return 1;
+  return cover[tIdx] === cVal ? 1 : 0;
+}
+
+function computeCoverEdgeAlpha(
+  cover: Uint8Array,
+  mask: Uint8Array,
+  widthPx: number,
+  heightPx: number,
+  px: number,
+  py: number,
+  cVal: number,
+  docX: number,
+  docY: number,
+  rOuterPx: number,
+  edgeSeed: number
+): number {
+  const rDiagPx = Math.max(1, Math.round(rOuterPx * 0.7071));
+
+  const outerMatches =
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rOuterPx, py, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rOuterPx, py, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px, py - rOuterPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px, py + rOuterPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rDiagPx, py - rDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rDiagPx, py - rDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rDiagPx, py + rDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rDiagPx, py + rDiagPx, cVal);
+
+  if (outerMatches === 8) {
+    return 1.0;
+  }
+
+  const rInPx = Math.max(1, Math.round(rOuterPx * 0.45));
+  const rInDiagPx = Math.max(1, Math.round(rInPx * 0.7071));
+  const innerMatches =
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rInPx, py, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rInPx, py, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px, py - rInPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px, py + rInPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rInDiagPx, py - rInDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rInDiagPx, py - rInDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px - rInDiagPx, py + rInDiagPx, cVal) +
+    isMatchingCoverAt(cover, mask, widthPx, heightPx, px + rInDiagPx, py + rInDiagPx, cVal);
+
+  const sameRatio = (outerMatches * 0.42 + innerMatches * 0.58) * 0.125;
+  const noiseOff = (valueNoise2D(edgeSeed, docX * 0.14, docY * 0.14) - 0.5) * 0.32;
+  return smoothstepRange(0.14, 0.92, sameRatio + noiseOff);
+}
+
+const PLOW_COS = new Float64Array(16);
+const PLOW_SIN = new Float64Array(16);
+for (let i = 0; i < 16; i += 1) {
+  const ang = (i * Math.PI) / 16;
+  PLOW_COS[i] = Math.cos(ang);
+  PLOW_SIN[i] = Math.sin(ang);
+}
 
 function evaluatePlainFieldsInto(
   docX: number,
@@ -1699,30 +1956,93 @@ function evaluatePlainFieldsInto(
   palette: ParsedThemePalette,
   out: RgbColor
 ): void {
-  const wx = docX + (valueNoise2D(warpSeed, docX * 0.045, docY * 0.045) - 0.5) * 4.5;
-  const wy = docY + (valueNoise2D((warpSeed + 17) >>> 0, docX * 0.045, docY * 0.045) - 0.5) * 4.5;
+  const wx = docX + (valueNoise2D(warpSeed, docX * 0.042, docY * 0.042) - 0.5) * 3.5;
+  const wy = docY + (valueNoise2D((warpSeed + 17) >>> 0, docX * 0.042, docY * 0.042) - 0.5) * 3.5;
 
-  const row = Math.floor(wy / PARCEL_H_DOC);
-  const rowShift = hash2DFloat(parcelSeed, 0, row) * PARCEL_W_DOC * 0.65;
-  const sx = wx + rowShift;
-  const col = Math.floor(sx / PARCEL_W_DOC);
+  const cxCell = Math.floor(wx / FIELD_CELL_DOC);
+  const cyCell = Math.floor(wy / FIELD_CELL_DOC);
 
-  const localX = sx - col * PARCEL_W_DOC;
-  const localY = wy - row * PARCEL_H_DOC;
+  let d1Sq = 1e9;
+  let d2Sq = 1e9;
+  let bestHash = 0;
 
-  const h = hash2D((parcelSeed + 31) >>> 0, col, row);
-  const angleIdx = h & 3;
-  const proj = docX * PARCEL_COS[angleIdx] + docY * PARCEL_SIN[angleIdx];
-  const furrowWave = 0.5 + 0.5 * Math.sin(proj * ((Math.PI * 2) / 4.2));
+  for (let dy = -1; dy <= 1; dy += 1) {
+    const gy = cyCell + dy;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      const gx = cxCell + dx;
+      const h = hash2D(parcelSeed, gx, gy);
+      const px = (gx + 0.16 + ((h & 0xffff) / 65536) * 0.68) * FIELD_CELL_DOC;
+      const py = (gy + 0.16 + (((h >>> 16) & 0xffff) / 65536) * 0.68) * FIELD_CELL_DOC;
+      const distSq = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+      if (distSq < d1Sq) {
+        d2Sq = d1Sq;
+        d1Sq = distSq;
+        bestHash = hash2D((parcelSeed + 31) >>> 0, gx, gy);
+      } else if (distSq < d2Sq) {
+        d2Sq = distSq;
+      }
+    }
+  }
 
-  const toneShift = (((h >>> 8) & 0xff) / 255 - 0.5) * 14;
-  const edgeDist = Math.min(localX, PARCEL_W_DOC - localX, localY, PARCEL_H_DOC - localY);
-  const borderT = 1 - smoothstepRange(0, 1.4, edgeDist);
+  const edgeDist = (Math.sqrt(d2Sq) - Math.sqrt(d1Sq)) * 0.5;
+  const tintBucket = bestHash & 7;
+  let baseR = palette.fields.r;
+  let baseG = palette.fields.g;
+  let baseB = palette.fields.b;
+  if (tintBucket === 1 || tintBucket === 2) {
+    // Pale fallow earth
+    baseR += (palette.land.r - baseR) * 0.38;
+    baseG += (palette.land.g - baseG) * 0.38;
+    baseB += (palette.land.b - baseB) * 0.38;
+  } else if (tintBucket === 3 || tintBucket === 6) {
+    // Warm ochre / tilled crop
+    baseR += (palette.fieldsFurrow.r - baseR) * 0.28;
+    baseG += (palette.fieldsFurrow.g - baseG) * 0.28;
+    baseB += (palette.fieldsFurrow.b - baseB) * 0.28;
+  } else if (tintBucket === 4) {
+    // Soft sage pasture plot
+    baseR += (palette.meadow.r - baseR) * 0.34;
+    baseG += (palette.meadow.g - baseG) * 0.34;
+    baseB += (palette.meadow.b - baseB) * 0.34;
+  }
 
-  const mixT = Math.min(1, furrowWave * 0.72 + borderT * 0.6);
-  out.r = palette.fields.r + (palette.fieldsFurrow.r - palette.fields.r) * mixT + toneShift;
-  out.g = palette.fields.g + (palette.fieldsFurrow.g - palette.fields.g) * mixT + toneShift * 0.85;
-  out.b = palette.fields.b + (palette.fieldsFurrow.b - palette.fields.b) * mixT + toneShift * 0.5;
+  const toneShift = (((bestHash >>> 8) & 0xff) / 255 - 0.5) * 14;
+  baseR += toneShift;
+  baseG += toneShift * 0.85;
+  baseB += toneShift * 0.6;
+
+  // Delicate hand-inked plow lines fading cleanly before plot edges
+  const angleIdx = (bestHash >>> 4) & 15;
+  const proj = docX * PLOW_COS[angleIdx] + docY * PLOW_SIN[angleIdx];
+  const wave = 0.5 + 0.5 * Math.sin(proj * ((Math.PI * 2) / 3.8));
+  const furrowFade = smoothstepRange(1.2, 3.0, edgeDist);
+  const furrowT = wave * wave * wave * 0.38 * furrowFade;
+
+  // Broken organic hedgerow / stone-wall dots along plot seams
+  let hedgeT = 0;
+  if (edgeDist < 1.35) {
+    const hedgeBreak = valueNoise2D((warpSeed + 73) >>> 0, docX * 0.32, docY * 0.32);
+    if (hedgeBreak > 0.34) {
+      hedgeT = (1 - smoothstepRange(0.2, 1.35, edgeDist)) * smoothstepRange(0.34, 0.7, hedgeBreak) * 0.56;
+    }
+  }
+
+  let r = baseR + (palette.fieldsFurrow.r - baseR) * furrowT;
+  let g = baseG + (palette.fieldsFurrow.g - baseG) * furrowT;
+  let b = baseB + (palette.fieldsFurrow.b - baseB) * furrowT;
+
+  if (hedgeT > 0) {
+    const hr = palette.forestShadow.r * 0.55 + palette.fieldsFurrow.r * 0.45;
+    const hg = palette.forestShadow.g * 0.55 + palette.fieldsFurrow.g * 0.45;
+    const hb = palette.forestShadow.b * 0.55 + palette.fieldsFurrow.b * 0.45;
+    r += (hr - r) * hedgeT;
+    g += (hg - g) * hedgeT;
+    b += (hb - b) * hedgeT;
+  }
+
+  out.r = r;
+  out.g = g;
+  out.b = b;
 }
 
 function evaluateReactiveFieldsInto(
@@ -1741,7 +2061,7 @@ function evaluateReactiveFieldsInto(
 ): void {
   evaluatePlainFieldsInto(docX, docY, parcelSeed, warpSeed, palette, plainRgb);
 
-  // Contour-aligned furrows on hills
+  // Gentle slope modulation on hills while preserving coherent Voronoi field plots
   let hillR = plainRgb.r;
   let hillG = plainRgb.g;
   let hillB = plainRgb.b;
@@ -1749,12 +2069,14 @@ function evaluateReactiveFieldsInto(
     const slopeWeight = smoothstepRange(0.18, 0.75, slope);
     const contourNoise = (valueNoise2D((warpSeed + 99) >>> 0, docX * 0.04, docY * 0.04) - 0.5) * 1.4;
     const contourWave = 0.5 + 0.5 * Math.sin(heightVal * 0.72 + contourNoise);
-    const cR = palette.fields.r + (palette.fieldsFurrow.r - palette.fields.r) * (contourWave * 0.78);
-    const cG = palette.fields.g + (palette.fieldsFurrow.g - palette.fields.g) * (contourWave * 0.78);
-    const cB = palette.fields.b + (palette.fieldsFurrow.b - palette.fields.b) * (contourWave * 0.78);
-    hillR = plainRgb.r + (cR - plainRgb.r) * slopeWeight;
-    hillG = plainRgb.g + (cG - plainRgb.g) * slopeWeight;
-    hillB = plainRgb.b + (cB - plainRgb.b) * slopeWeight;
+    const furrowLine = contourWave * contourWave * 0.34;
+    const cR = plainRgb.r + (palette.fieldsFurrow.r - plainRgb.r) * furrowLine;
+    const cG = plainRgb.g + (palette.fieldsFurrow.g - plainRgb.g) * furrowLine;
+    const cB = plainRgb.b + (palette.fieldsFurrow.b - plainRgb.b) * furrowLine;
+    const blend = slopeWeight * 0.22;
+    hillR = plainRgb.r + (cR - plainRgb.r) * blend;
+    hillG = plainRgb.g + (cG - plainRgb.g) * blend;
+    hillB = plainRgb.b + (cB - plainRgb.b) * blend;
   }
 
   // Discontinuous mountain terraces
@@ -1766,20 +2088,20 @@ function evaluateReactiveFieldsInto(
     const pocket = smoothstepRange(0.46, 0.7, valueNoise2D(terraceSeed, docX * 0.055, docY * 0.055));
     const crestFade = 1 - smoothstepRange(205, 235, heightVal);
     const steepFade = 1 - smoothstepRange(5.5, 11.0, slope);
-    mtnAlpha = pocket * crestFade * steepFade * 0.78;
+    mtnAlpha = pocket * crestFade * steepFade * 0.72;
     const stepWave = Math.pow(0.5 + 0.5 * Math.sin(heightVal * 0.85), 1.45);
-    mtnR = palette.fields.r + (palette.stone.r - palette.fields.r) * (stepWave * 0.68);
-    mtnG = palette.fields.g + (palette.stone.g - palette.fields.g) * (stepWave * 0.68);
-    mtnB = palette.fields.b + (palette.stone.b - palette.fields.b) * (stepWave * 0.68);
+    mtnR = palette.fields.r + (palette.stone.r - palette.fields.r) * (stepWave * 0.62);
+    mtnG = palette.fields.g + (palette.stone.g - palette.fields.g) * (stepWave * 0.62);
+    mtnB = palette.fields.b + (palette.stone.b - palette.fields.b) * (stepWave * 0.62);
   }
 
   // Beach attenuation keeping immediate surf sand legible while showing nearby fields clearly
   const beachFade =
-    distWaterDoc < 1.2 ? 0.18 : 0.46 + 0.4 * smoothstepRange(1.2, 6.0, distWaterDoc);
+    distWaterDoc < 1.2 ? 0.16 : 0.42 + 0.36 * smoothstepRange(1.2, 6.0, distWaterDoc);
 
   out.alpha =
-    w.plain * 0.86 +
-    w.hill * 0.74 +
+    w.plain * 0.88 +
+    w.hill * 0.80 +
     w.mountain * mtnAlpha +
     w.beach * beachFade;
 
@@ -1818,8 +2140,9 @@ function evaluateSurfaceCoverInto(
   shade: number,
   seed: number,
   palette: ParsedThemePalette,
-  out: RgbColor
+  out: FieldShadeOut
 ): boolean {
+  out.alpha = 1.0;
   switch (cVal) {
     case COVER_SAND:
       evaluateSandInto(worldX, worldY, docX, docY, shade, seed, palette, out);
@@ -2090,7 +2413,7 @@ function evaluateMeadowInto(
   shade: number,
   seed: number,
   palette: ParsedThemePalette,
-  out: RgbColor
+  out: FieldShadeOut
 ): void {
   const fieldVar = valueNoise2D((seed ^ 0x4d4541) >>> 0, docX * 0.035, docY * 0.035) - 0.5;
   const microVar = valueNoise2D((seed ^ 0x4d4542) >>> 0, docX * 0.16, docY * 0.16) - 0.5;
@@ -2099,12 +2422,13 @@ function evaluateMeadowInto(
   let r = palette.meadow.r + fieldVar * 14 + microVar * 8 + shade * 12 + grain;
   let g = palette.meadow.g + fieldVar * 16 + microVar * 9 + shade * 12 + grain;
   let b = palette.meadow.b + fieldVar * 10 + microVar * 6 + shade * 9 + grain;
+  let alpha = 0.56;
 
-  // Cartographic 3-blade grass tufts inside global grid cells
+  // Cartographic 3-blade grass tufts & wildflowers inside global grid cells
   const gx = Math.floor(docX / MEADOW_CELL_DOC);
   const gy = Math.floor(docY / MEADOW_CELL_DOC);
   const j = cellJitter(seed, gx, gy, 0x475253);
-  if (j.v < 0.62) {
+  if (j.v < 0.65) {
     const cx = (gx + 0.28 + j.dx * 0.44) * MEADOW_CELL_DOC;
     const cy = (gy + 0.28 + j.dy * 0.44) * MEADOW_CELL_DOC;
     const dx = docX - cx;
@@ -2115,17 +2439,31 @@ function evaluateMeadowInto(
       const inLeft = Math.abs(dx - dy * 0.55 + 0.65) <= bladeHalfW && dy >= -1.6 && dy <= 1.0;
       const inRight = Math.abs(dx + dy * 0.55 - 0.65) <= bladeHalfW && dy >= -1.6 && dy <= 1.0;
       if (inCenter || inLeft || inRight) {
-        const tuftMix = 0.78;
+        const tuftMix = 0.82;
         r += (palette.meadowAccent.r - r) * tuftMix;
         g += (palette.meadowAccent.g - g) * tuftMix;
         b += (palette.meadowAccent.b - b) * tuftMix;
+        alpha = 0.88;
       }
+    }
+  } else if (j.v > 0.90) {
+    // Subtle sunlit wildflower stipple
+    const cx = (gx + 0.35 + j.dx * 0.3) * MEADOW_CELL_DOC;
+    const cy = (gy + 0.35 + j.dy * 0.3) * MEADOW_CELL_DOC;
+    const dSq = (docX - cx) * (docX - cx) + (docY - cy) * (docY - cy);
+    const petalR = Math.max(0.55, avgDocPerPx * 0.42);
+    if (dSq <= petalR * petalR) {
+      r = palette.mountainCrest.r;
+      g = palette.mountainCrest.g;
+      b = palette.mountainCrest.b * 0.88;
+      alpha = 0.84;
     }
   }
 
   out.r = r;
   out.g = g;
   out.b = b;
+  out.alpha = alpha;
 }
 
 function evaluateLavaInto(

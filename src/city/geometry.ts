@@ -381,6 +381,104 @@ export function isPointInsidePlaza(
   return Math.abs(lx) <= hw && Math.abs(ly) <= hh;
 }
 
+function segmentIntersectsExpandedAabb(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  halfW: number,
+  halfH: number
+): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-9) {
+      return q >= 0;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+
+  return (
+    clip(-dx, ax + halfW) &&
+    clip(dx, halfW - ax) &&
+    clip(-dy, ay + halfH) &&
+    clip(dy, halfH - ay)
+  );
+}
+
+/**
+ * Exact Oriented Bounding Box vs polyline corridor check in the building's local rotated frame
+ * so long buildings aligned to a street sit cleanly at the curb without wasting block space.
+ */
+export function doesOrientedBoxTouchPath(
+  box: OrientedBox,
+  path: PathObject,
+  marginDoc = 2.0
+): boolean {
+  const pts = path.points;
+  const count = Math.floor(pts.length / 2);
+  if (count < 2) return false;
+
+  const roadHalf = path.strokeWidthDoc * 0.52 + marginDoc;
+  const halfW = box.width * 0.5 + roadHalf;
+  const halfH = box.height * 0.5 + roadHalf;
+  const boxRad = (-box.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(boxRad);
+  const sin = Math.sin(boxRad);
+
+  if (Math.abs(path.rotationDeg) < 1e-6) {
+    const ox = path.x - box.x;
+    const oy = path.y - box.y;
+    for (let i = 0; i < count - 1; i += 1) {
+      const dx0 = ox + pts[i * 2];
+      const dy0 = oy + pts[i * 2 + 1];
+      const dx1 = ox + pts[(i + 1) * 2];
+      const dy1 = oy + pts[(i + 1) * 2 + 1];
+      const lax = dx0 * cos - dy0 * sin;
+      const lay = dx0 * sin + dy0 * cos;
+      const lbx = dx1 * cos - dy1 * sin;
+      const lby = dx1 * sin + dy1 * cos;
+      if (segmentIntersectsExpandedAabb(lax, lay, lbx, lby, halfW, halfH)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const pRad = (path.rotationDeg * Math.PI) / 180;
+  const pCos = Math.cos(pRad);
+  const pSin = Math.sin(pRad);
+  for (let i = 0; i < count - 1; i += 1) {
+    const lx0 = pts[i * 2];
+    const ly0 = pts[i * 2 + 1];
+    const lx1 = pts[(i + 1) * 2];
+    const ly1 = pts[(i + 1) * 2 + 1];
+    const dx0 = path.x + lx0 * pCos - ly0 * pSin - box.x;
+    const dy0 = path.y + lx0 * pSin + ly0 * pCos - box.y;
+    const dx1 = path.x + lx1 * pCos - ly1 * pSin - box.x;
+    const dy1 = path.y + lx1 * pSin + ly1 * pCos - box.y;
+    const lax = dx0 * cos - dy0 * sin;
+    const lay = dx0 * sin + dy0 * cos;
+    const lbx = dx1 * cos - dy1 * sin;
+    const lby = dx1 * sin + dy1 * cos;
+    if (segmentIntersectsExpandedAabb(lax, lay, lbx, lby, halfW, halfH)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isBoxBlockedByExistingFeatures(
   doc: MapDocument,
   candidate: OrientedBox,
@@ -404,12 +502,9 @@ export function isBoxBlockedByExistingFeatures(
         return true;
       }
     } else if (obj.type === 'path' && URBAN_BLOCKING_PATH_KINDS.has(obj.kind)) {
-      const hit = closestPointOnPolyline(candidate.x, candidate.y, obj);
-      if (hit) {
-        const minClear = obj.strokeWidthDoc * 0.56 + candidateRadiusDoc + 2.5;
-        if (hit.dist < minClear) {
-          return true;
-        }
+      const roadMargin = obj.kind === 'river' || obj.kind === 'canal' ? 4.5 : 2.0;
+      if (doesOrientedBoxTouchPath(candidate, obj, roadMargin)) {
+        return true;
       }
     }
   }

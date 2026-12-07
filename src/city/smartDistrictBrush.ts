@@ -35,6 +35,8 @@ export interface DistrictPresetSpec {
   aspectRange: readonly [number, number];
   spacingMultiplier: number;
   shapes: ReadonlyArray<{ shape: BuildingShape; weight: number }>;
+  anchorScaleRange?: readonly [number, number];
+  anchorShapes?: ReadonlyArray<BuildingShape>;
 }
 
 export const DISTRICT_PRESETS: ReadonlyArray<DistrictPresetSpec> = [
@@ -49,33 +51,39 @@ export const DISTRICT_PRESETS: ReadonlyArray<DistrictPresetSpec> = [
       { shape: 'rect', weight: 0.65 },
       { shape: 'l-shape', weight: 0.25 },
       { shape: 'courtyard', weight: 0.1 }
-    ]
+    ],
+    anchorScaleRange: [1.38, 1.72],
+    anchorShapes: ['courtyard', 'l-shape', 'rect']
   },
   {
     id: 'dense-slums',
     label: 'Borgo fitto e vicoli',
     description: 'Casupole minute, fitte e leggermente irregolari per quartieri popolari.',
-    baseWidthRange: [17, 30],
+    baseWidthRange: [18, 31],
     aspectRange: [0.62, 0.92],
-    spacingMultiplier: 0.72,
+    spacingMultiplier: 0.74,
     shapes: [
       { shape: 'rect', weight: 0.76 },
       { shape: 'l-shape', weight: 0.2 },
       { shape: 'tower', weight: 0.04 }
-    ]
+    ],
+    anchorScaleRange: [1.35, 1.68],
+    anchorShapes: ['l-shape', 'courtyard', 'rect']
   },
   {
     id: 'noble-manors',
     label: 'Palazzi nobiliari',
     description: 'Grandi residenze con corte interna, giardini e ali a L.',
-    baseWidthRange: [44, 70],
+    baseWidthRange: [44, 72],
     aspectRange: [0.68, 0.95],
     spacingMultiplier: 1.38,
     shapes: [
       { shape: 'courtyard', weight: 0.55 },
       { shape: 'l-shape', weight: 0.3 },
       { shape: 'rect', weight: 0.15 }
-    ]
+    ],
+    anchorScaleRange: [1.32, 1.62],
+    anchorShapes: ['courtyard', 'l-shape']
   },
   {
     id: 'market-quarter',
@@ -88,20 +96,24 @@ export const DISTRICT_PRESETS: ReadonlyArray<DistrictPresetSpec> = [
       { shape: 'market', weight: 0.48 },
       { shape: 'rect', weight: 0.36 },
       { shape: 'l-shape', weight: 0.16 }
-    ]
+    ],
+    anchorScaleRange: [1.38, 1.75],
+    anchorShapes: ['market', 'courtyard', 'l-shape']
   },
   {
     id: 'harbor-docks',
     label: 'Magazzini portuali',
     description: 'Capannoni allungati allineati a banchine, fiumi e canali.',
-    baseWidthRange: [36, 60],
+    baseWidthRange: [36, 62],
     aspectRange: [0.42, 0.68],
     spacingMultiplier: 1.12,
     shapes: [
       { shape: 'rect', weight: 0.68 },
       { shape: 'market', weight: 0.22 },
       { shape: 'l-shape', weight: 0.1 }
-    ]
+    ],
+    anchorScaleRange: [1.35, 1.7],
+    anchorShapes: ['rect', 'market', 'l-shape']
   }
 ];
 
@@ -274,31 +286,52 @@ export function generateDistrictBuildingsAlongStroke(
       ? params.renderStyle
       : undefined;
   const buildingGapDoc = irregularity < 0.25 ? 2.2 : 3.2;
-  const maxPerStroke = 150;
+  const maxPerStroke = 160;
+  const anchorScaleRange = preset.anchorScaleRange ?? [1.35, 1.68];
+  const anchorShapes = preset.anchorShapes ?? ['courtyard', 'l-shape', 'rect'];
+  const consumedIndices = new Set<number>();
 
-  for (const pt of candidates) {
-    if (created.length >= maxPerStroke) break;
-    if (rng() > 0.35 + density * 0.68) continue;
+  const tryPlaceCandidateAt = (
+    pt: { x: number; y: number },
+    isAnchorPass: boolean
+  ): void => {
+    if (created.length >= maxPerStroke) return;
+    if (!isAnchorPass && rng() > 0.35 + density * 0.68) return;
 
-    const shape = pickWeightedShape(preset, rng);
+    const nearestStreet = findNearestUrbanStreet(doc, pt.x, pt.y, 145);
+    if (isAnchorPass) {
+      const nearAvenue = nearestStreet?.path.kind === 'avenue';
+      const anchorProb = nearAvenue ? 0.28 : 0.16;
+      if (rng() > anchorProb) return;
+    }
+
+    const shape = isAnchorPass
+      ? anchorShapes[Math.floor(rng() * anchorShapes.length)]
+      : pickWeightedShape(preset, rng);
+
+    const anchorBoost = isAnchorPass
+      ? anchorScaleRange[0] + rng() * (anchorScaleRange[1] - anchorScaleRange[0])
+      : 1.0;
+
     const width =
       (preset.baseWidthRange[0] +
         rng() * (preset.baseWidthRange[1] - preset.baseWidthRange[0])) *
-      scale;
+      scale *
+      anchorBoost;
     const aspect =
       preset.aspectRange[0] +
       rng() * (preset.aspectRange[1] - preset.aspectRange[0]);
-    let finalWidth = Number(clampNumber(width, 12, 110).toFixed(1));
-    let finalHeight = Number(clampNumber(width * aspect, 12, 110).toFixed(1));
+    const maxDim = isAnchorPass ? 132 : 110;
+    let finalWidth = Number(clampNumber(width, 14, maxDim).toFixed(1));
+    let finalHeight = Number(clampNumber(width * aspect, 12, maxDim).toFixed(1));
     if (shape === 'tower') {
       const side = Math.min(finalWidth, finalHeight) * 0.78;
       finalWidth = Number(clampNumber(side, 14, 42).toFixed(1));
       finalHeight = finalWidth;
     } else if (shape === 'courtyard') {
-      finalHeight = Number(clampNumber(finalWidth * (0.78 + rng() * 0.2), 20, 110).toFixed(1));
+      finalHeight = Number(clampNumber(finalWidth * (0.78 + rng() * 0.2), 22, maxDim).toFixed(1));
     }
 
-    const nearestStreet = findNearestUrbanStreet(doc, pt.x, pt.y, 145);
     let baseAngleDeg = 0;
     let cx = pt.x;
     let cy = pt.y;
@@ -306,9 +339,9 @@ export function generateDistrictBuildingsAlongStroke(
     if (nearestStreet) {
       baseAngleDeg = nearestStreet.angleDeg;
       const curbClearance =
-        nearestStreet.path.strokeWidthDoc * 0.56 + finalHeight * 0.5 + 3.5;
+        nearestStreet.path.strokeWidthDoc * 0.54 + finalHeight * 0.5 + 2.2;
       // Gently snap lot front closer to curb if very near road centerline
-      if (nearestStreet.dist < curbClearance + 22 && nearestStreet.dist > 1) {
+      if (nearestStreet.dist < curbClearance + 24 && nearestStreet.dist > 1) {
         const vx = pt.x - nearestStreet.projX;
         const vy = pt.y - nearestStreet.projY;
         const len = Math.hypot(vx, vy);
@@ -343,14 +376,14 @@ export function generateDistrictBuildingsAlongStroke(
       rotationDeg
     };
 
-    if (!areBuildingCornersOnLand(doc, candidateBox)) continue;
+    if (!areBuildingCornersOnLand(doc, candidateBox)) return;
     if (
       candidateBox.x < 14 ||
       candidateBox.y < 14 ||
       candidateBox.x > doc.manifest.space.width - 14 ||
       candidateBox.y > doc.manifest.space.height - 14
     ) {
-      continue;
+      return;
     }
 
     const candidateRadius = Math.hypot(finalWidth * 0.45, finalHeight * 0.45);
@@ -363,7 +396,7 @@ export function generateDistrictBuildingsAlongStroke(
         buildingGapDoc
       )
     ) {
-      continue;
+      return;
     }
 
     const buildingSeed = (seedBase ^ Math.round(cx * 31 + cy * 79) ^ created.length) >>> 0;
@@ -382,12 +415,29 @@ export function generateDistrictBuildingsAlongStroke(
       rotationDeg,
       roofColor,
       ...(customStyle ? { renderStyle: customStyle } : {}),
-      districtTag: params.preset,
+      districtTag: isAnchorPass ? `${params.preset}-anchor` : params.preset,
       seed: buildingSeed
     });
 
     placedBoxes.push(candidateBox);
     created.push(bldg);
+  };
+
+  // Pass 1: Place larger anchor buildings (manors, guildhalls, warehouses, market halls) before blocks fragment
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (created.length >= Math.round(maxPerStroke * 0.25)) break;
+    const before = created.length;
+    tryPlaceCandidateAt(candidates[i], true);
+    if (created.length > before) {
+      consumedIndices.add(i);
+    }
+  }
+
+  // Pass 2: Fill remaining street fronts with ordinary town houses & cottages
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (created.length >= maxPerStroke) break;
+    if (consumedIndices.has(i)) continue;
+    tryPlaceCandidateAt(candidates[i], false);
   }
 
   return created;

@@ -306,10 +306,10 @@ export function generateProceduralWorldTerrain(
       const combinedRidge = primaryRidge * 0.78 + spurRidge * 0.22;
 
       const coastFade = smoothstepRange(0.01, 0.22, inlandDepth);
-      const rollingHills = (14 + hillBase * 76) * Math.min(1, coastFade * 0.85 + 0.15);
+      const rollingHills = (14 + hillBase * 62) * Math.min(1, coastFade * 0.85 + 0.15);
       const mountainSpire =
-        Math.pow(combinedRidge, 1.15) * 235 * mtnStrength * beltMask * coastFade;
-      const spineProfile = 0.28 + 0.72 * smoothstepRange(0.28, 0.82, combinedRidge);
+        Math.pow(combinedRidge, 1.02) * 260 * mtnStrength * beltMask * coastFade;
+      const spineProfile = 0.42 + 0.58 * smoothstepRange(0.22, 0.78, combinedRidge);
 
       const hFloat = rollingHills + mountainSpire * spineProfile;
       const nextHeight = clampNumber(Math.round(hFloat), 4, 255);

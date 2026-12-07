@@ -122,6 +122,52 @@ function clipPolylineToLand(
   return subPolylines;
 }
 
+function stitchEndpointsToExistingRoads(
+  doc: MapDocument,
+  pts: number[],
+  maxDistDoc: number
+): number[] {
+  if (pts.length < 4 || maxDistDoc <= 1) return pts;
+  const out = [...pts];
+  const tryEndpoint = (isStart: boolean) => {
+    const idx = isStart ? 0 : out.length - 2;
+    const px = out[idx];
+    const py = out[idx + 1];
+    let best: { x: number; y: number; d: number } | null = null;
+    for (const obj of doc.manifest.objects) {
+      if (obj.type !== 'path') continue;
+      if (obj.kind !== 'avenue' && obj.kind !== 'road' && obj.kind !== 'alley') continue;
+      const wPts = getPathWorldPoints(obj);
+      const count = Math.floor(wPts.length / 2);
+      for (let i = 0; i < count - 1; i += 1) {
+        const hit = distPointToSegment(
+          px,
+          py,
+          wPts[i * 2],
+          wPts[i * 2 + 1],
+          wPts[(i + 1) * 2],
+          wPts[(i + 1) * 2 + 1]
+        );
+        if (hit.dist <= maxDistDoc && (!best || hit.dist < best.d)) {
+          best = { x: hit.projX, y: hit.projY, d: hit.dist };
+        }
+      }
+    }
+    if (best && best.d >= 2.5) {
+      const wx = clampNumber(best.x, 8, doc.manifest.space.width - 8);
+      const wy = clampNumber(best.y, 8, doc.manifest.space.height - 8);
+      if (isStart) {
+        out.unshift(wx, wy);
+      } else {
+        out.push(wx, wy);
+      }
+    }
+  };
+  tryEndpoint(true);
+  tryEndpoint(false);
+  return out;
+}
+
 function addClippedRoad(
   doc: MapDocument,
   absPoints: readonly number[],
@@ -129,9 +175,12 @@ function addClippedRoad(
   strokeWidthDoc: number,
   layerId: string,
   smooth: boolean,
-  outPaths: PathObject[]
+  outPaths: PathObject[],
+  stitchMaxDist = 0
 ): void {
-  const clippedList = clipPolylineToLand(doc, absPoints);
+  const prepared =
+    stitchMaxDist > 0 ? stitchEndpointsToExistingRoads(doc, [...absPoints], stitchMaxDist) : absPoints;
+  const clippedList = clipPolylineToLand(doc, prepared);
   const cityPalette = getCityThemePalette(doc.theme);
   for (const poly of clippedList) {
     if (poly.length < 4) continue;
@@ -311,6 +360,57 @@ function generateOrganicStreetNetwork(
     }
   };
 
+  // Pre-load nearby existing urban roads so multiple organic networks intersect & stitch seamlessly
+  const searchPad = spacing * 1.4;
+  const sMinX = minX - searchPad;
+  const sMinY = minY - searchPad;
+  const sMaxX = maxX + searchPad;
+  const sMaxY = maxY + searchPad;
+  const existingNearEdges: Array<{
+    ax: number;
+    ay: number;
+    bx: number;
+    by: number;
+    angle: number;
+    tier: 'avenue' | 'road' | 'alley';
+  }> = [];
+  let existingRoadId = -1;
+
+  for (const obj of doc.manifest.objects) {
+    if (obj.type !== 'path') continue;
+    if (obj.kind !== 'avenue' && obj.kind !== 'road' && obj.kind !== 'alley') continue;
+    const wPts = getPathWorldPoints(obj);
+    const n = Math.floor(wPts.length / 2);
+    if (n < 2) continue;
+    let touchesSearch = false;
+    for (let i = 0; i < n; i += 1) {
+      const px = wPts[i * 2];
+      const py = wPts[i * 2 + 1];
+      if (px >= sMinX && px <= sMaxX && py >= sMinY && py <= sMaxY) {
+        touchesSearch = true;
+        break;
+      }
+    }
+    if (!touchesSearch) continue;
+    const rid = existingRoadId--;
+    registerPolyline(wPts, rid, obj.kind);
+    for (let i = 0; i < n - 1; i += 1) {
+      const ax = wPts[i * 2];
+      const ay = wPts[i * 2 + 1];
+      const bx = wPts[(i + 1) * 2];
+      const by = wPts[(i + 1) * 2 + 1];
+      if (Math.hypot(bx - ax, by - ay) < 2) continue;
+      existingNearEdges.push({
+        ax,
+        ay,
+        bx,
+        by,
+        angle: Math.atan2(by - ay, bx - ax),
+        tier: obj.kind
+      });
+    }
+  }
+
   const findFirstSegmentHit = (
     ax: number,
     ay: number,
@@ -405,11 +505,32 @@ function generateOrganicStreetNetwork(
       maxX,
       maxY
     );
+    let startX = startEdge.x;
+    let startY = startEdge.y;
+    // Stitch arterial origin outward to an adjacent existing street if one lies nearby outside rect
+    if (existingNearEdges.length > 0) {
+      const stitchOutMax = spacing * 0.95;
+      let bestAnchor: { x: number; y: number; d: number } | null = null;
+      for (const seg of existingNearEdges) {
+        const hit = distPointToSegment(startEdge.x, startEdge.y, seg.ax, seg.ay, seg.bx, seg.by);
+        if (hit.dist <= stitchOutMax && (!bestAnchor || hit.dist < bestAnchor.d)) {
+          bestAnchor = { x: hit.projX, y: hit.projY, d: hit.dist };
+        }
+      }
+      if (bestAnchor && bestAnchor.d >= 2) {
+        startX = clampNumber(bestAnchor.x, 8, doc.manifest.space.width - 8);
+        startY = clampNumber(bestAnchor.y, 8, doc.manifest.space.height - 8);
+      }
+    }
+
     const targetHubX = hubX + (rng() - 0.5) * Math.min(28, minDim * 0.12);
     const targetHubY = hubY + (rng() - 0.5) * Math.min(28, minDim * 0.12);
 
     const roadId = nextRoadId++;
-    const pts: number[] = [startEdge.x, startEdge.y];
+    const pts: number[] = [startX, startY];
+    if (Math.hypot(startEdge.x - startX, startEdge.y - startY) >= 4) {
+      pts.push(startEdge.x, startEdge.y);
+    }
     let cx = startEdge.x;
     let cy = startEdge.y;
     let heading = Math.atan2(targetHubY - cy, targetHubX - cx);
@@ -445,7 +566,7 @@ function generateOrganicStreetNetwork(
 
       if (stopAtCrossingAfterHub && step >= 3) {
         const hit = findFirstSegmentHit(cx, cy, clipped.x, clipped.y, roadId, 0.02);
-        if (hit) {
+        if (hit && hit.seg.roadId > 0) {
           pts.push(hit.x, hit.y);
           break;
         }
@@ -456,6 +577,23 @@ function generateOrganicStreetNetwork(
       cy = clipped.y;
 
       if (clipped.clipped) {
+        // Stitch arterial exit outward to an adjacent existing street if one lies nearby outside rect
+        if (existingNearEdges.length > 0) {
+          const stitchOutMax = spacing * 0.95;
+          let bestExit: { x: number; y: number; d: number } | null = null;
+          for (const seg of existingNearEdges) {
+            const hit = distPointToSegment(cx, cy, seg.ax, seg.ay, seg.bx, seg.by);
+            if (hit.dist <= stitchOutMax && (!bestExit || hit.dist < bestExit.d)) {
+              bestExit = { x: hit.projX, y: hit.projY, d: hit.dist };
+            }
+          }
+          if (bestExit && bestExit.d >= 3) {
+            pts.push(
+              clampNumber(bestExit.x, 8, doc.manifest.space.width - 8),
+              clampNumber(bestExit.y, 8, doc.manifest.space.height - 8)
+            );
+          }
+        }
         usedEntryAngles.push(Math.atan2(cy - hubY, cx - hubX));
         break;
       }
@@ -530,16 +668,16 @@ function generateOrganicStreetNetwork(
       i + 1,
       0,
       'road',
-      0.5,
-      1.05,
+      0.65,
+      1.18,
       0.42
     );
   }
 
-  const maxCollectors = clampNumber(Math.round(areaUnits * 3.0), 12, 85);
+  const maxCollectors = clampNumber(Math.round(areaUnits * 2.6), 10, 75);
   const collectorStep = clampNumber(spacing * 0.24, 15, 26);
   const collectorSnapRadius = clampNumber(spacing * 0.4, 22, 46);
-  const minClearSpacing = spacing * 0.36;
+  const minClearSpacing = Math.max(spacing * 0.58, 56);
   let generatedCollectors = 0;
 
   // Deterministic shuffled index cursor so branches interleave across all arterials rather than saturating one corner first
@@ -605,7 +743,7 @@ function generateOrganicStreetNetwork(
           const turnToSnap = shortestAngleDiffRad(toProjAngle, heading);
           const crossAngle = shortestAngleDiffRad(toProjAngle, near.seg.angle);
           const oppCross = Math.abs(Math.PI - crossAngle);
-          if (turnToSnap < 0.95 && Math.min(crossAngle, oppCross) > 0.42) {
+          if (turnToSnap < 0.95 && Math.min(crossAngle, oppCross) > 0.55) {
             pts.push(near.projX, near.projY);
             connected = true;
             break;
@@ -631,6 +769,22 @@ function generateOrganicStreetNetwork(
       cy = clipped.y;
 
       if (clipped.clipped) {
+        if (existingNearEdges.length > 0) {
+          const stitchOutMax = spacing * 0.75;
+          let bestExit: { x: number; y: number; d: number } | null = null;
+          for (const seg of existingNearEdges) {
+            const hit = distPointToSegment(cx, cy, seg.ax, seg.ay, seg.bx, seg.by);
+            if (hit.dist <= stitchOutMax && (!bestExit || hit.dist < bestExit.d)) {
+              bestExit = { x: hit.projX, y: hit.projY, d: hit.dist };
+            }
+          }
+          if (bestExit && bestExit.d >= 2.5) {
+            pts.push(
+              clampNumber(bestExit.x, 8, doc.manifest.space.width - 8),
+              clampNumber(bestExit.y, 8, doc.manifest.space.height - 8)
+            );
+          }
+        }
         connected = true;
         break;
       }
@@ -695,16 +849,17 @@ function generateOrganicStreetNetwork(
     }
   }
 
-  const maxAlleys = clampNumber(Math.round(areaUnits * 1.8), 4, 45);
+  const maxAlleys = clampNumber(Math.round(areaUnits * 1.4), 3, 36);
   const alleyStep = clampNumber(spacing * 0.2, 12, 20);
+  const minAlleyClear = Math.max(spacing * 0.44, 44);
   let generatedAlleys = 0;
 
   while (alleySprouts.length > 0 && generatedAlleys < maxAlleys) {
     const idx = Math.floor(rng() * alleySprouts.length);
     const sprout = alleySprouts.splice(idx, 1)[0];
-    const probeX = sprout.x + Math.cos(sprout.angle) * (spacing * 0.28);
-    const probeY = sprout.y + Math.sin(sprout.angle) * (spacing * 0.28);
-    if (hasCloseParallelOrJunction(probeX, probeY, sprout.angle, spacing * 0.28, sprout.parentRoadId)) {
+    const probeX = sprout.x + Math.cos(sprout.angle) * minAlleyClear;
+    const probeY = sprout.y + Math.sin(sprout.angle) * minAlleyClear;
+    if (hasCloseParallelOrJunction(probeX, probeY, sprout.angle, minAlleyClear * 0.95, sprout.parentRoadId)) {
       continue;
     }
 
@@ -757,6 +912,22 @@ function generateOrganicStreetNetwork(
       cx = clipped.x;
       cy = clipped.y;
       if (clipped.clipped) {
+        if (existingNearEdges.length > 0) {
+          const stitchOutMax = spacing * 0.75;
+          let bestExit: { x: number; y: number; d: number } | null = null;
+          for (const seg of existingNearEdges) {
+            const hit = distPointToSegment(cx, cy, seg.ax, seg.ay, seg.bx, seg.by);
+            if (hit.dist <= stitchOutMax && (!bestExit || hit.dist < bestExit.d)) {
+              bestExit = { x: hit.projX, y: hit.projY, d: hit.dist };
+            }
+          }
+          if (bestExit && bestExit.d >= 2.5) {
+            pts.push(
+              clampNumber(bestExit.x, 8, doc.manifest.space.width - 8),
+              clampNumber(bestExit.y, 8, doc.manifest.space.height - 8)
+            );
+          }
+        }
         connected = true;
         break;
       }
@@ -889,7 +1060,8 @@ export function generateStreetGridInRect(
         isMain ? 14 : 8.5,
         layerVec,
         false,
-        streets
+        streets,
+        spacing * 0.45
       );
     }
 
@@ -912,7 +1084,8 @@ export function generateStreetGridInRect(
         isMain ? 14 : 8.5,
         layerVec,
         false,
-        streets
+        streets,
+        spacing * 0.45
       );
     }
   }

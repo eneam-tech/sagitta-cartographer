@@ -16,6 +16,19 @@ export interface DrawNaturalRiverOptions {
   worldOrigin?: RiverWorldOrigin;
 }
 
+export interface RiverLandReach {
+  startIdx: number;
+  endIdx: number;
+  entersFromWater: boolean;
+  exitsToWater: boolean;
+  inletStartIdx: number;
+  inletLandSolidIdx: number;
+  inletCasingFadeEndIdx: number;
+  outletEndIdx: number;
+  outletLandStartIdx: number;
+  outletCasingFadeStartIdx: number;
+}
+
 export interface NaturalRiverSpinePoint {
   x: number;
   y: number;
@@ -29,6 +42,7 @@ export interface NaturalRiverSpinePoint {
   rightW: number;
   seaFade: number;
   estuaryBoost: number;
+  onLand: boolean;
 }
 
 function parseHexRgb(hex: string): [number, number, number] {
@@ -136,10 +150,10 @@ function sampleLandFractionAroundWorldPoint(doc: MapDocument, wx: number, wy: nu
 
   const offsets: ReadonlyArray<readonly [number, number]> = [
     [0, 0],
-    [-6, 0],
-    [6, 0],
-    [0, -6],
-    [0, 6]
+    [-3.5, 0],
+    [3.5, 0],
+    [0, -3.5],
+    [0, 3.5]
   ];
   let landHits = 0;
   for (let i = 0; i < offsets.length; i += 1) {
@@ -163,11 +177,23 @@ export function buildNaturalRiverSpine(
   path: PathObject,
   doc?: MapDocument,
   worldOrigin?: RiverWorldOrigin
-): { points: NaturalRiverSpinePoint[]; coastEnterIdx: number; mouthEndIdx: number } {
+): {
+  points: NaturalRiverSpinePoint[];
+  coastEnterIdx: number;
+  mouthEndIdx: number;
+  landReaches: RiverLandReach[];
+  sawLandAlongRiver: boolean;
+} {
   const rawPts = path.smooth !== false ? sampleSmoothRiverInput(path.points, 5) : [...path.points];
   const rawCount = Math.floor(rawPts.length / 2);
   if (rawCount < 2) {
-    return { points: [], coastEnterIdx: -1, mouthEndIdx: -1 };
+    return {
+      points: [],
+      coastEnterIdx: -1,
+      mouthEndIdx: -1,
+      landReaches: [],
+      sawLandAlongRiver: false
+    };
   }
 
   // Compute cumulative arc length of smoothed input polyline
@@ -182,7 +208,13 @@ export function buildNaturalRiverSpine(
   }
 
   if (totalLen < 0.5) {
-    return { points: [], coastEnterIdx: -1, mouthEndIdx: -1 };
+    return {
+      points: [],
+      coastEnterIdx: -1,
+      mouthEndIdx: -1,
+      landReaches: [],
+      sawLandAlongRiver: false
+    };
   }
 
   // Resample uniformly along arc length so straight user drags gain natural organic bends
@@ -266,43 +298,176 @@ export function buildNaturalRiverSpine(
   const sin = Math.sin(rad);
 
   const seaFades = new Float64Array(sampleCount);
+  const onLandFlags = new Uint8Array(sampleCount);
+  onLandFlags.fill(1);
   let coastEnterIdx = -1;
   let mouthEndIdx = -1;
+  let sawLandAlongRiver = true;
+  const landReaches: RiverLandReach[] = [];
 
   if (doc) {
     const landFrac = new Float64Array(sampleCount);
-    let sawLandAlongRiver = false;
+    sawLandAlongRiver = false;
     for (let i = 0; i < sampleCount; i += 1) {
       const wx = origin.x + xs[i] * cos - ys[i] * sin;
       const wy = origin.y + xs[i] * sin + ys[i] * cos;
       const lf = sampleLandFractionAroundWorldPoint(doc, wx, wy);
       landFrac[i] = lf;
-      if (lf >= 0.4) {
+      const onLand = lf >= 0.45;
+      onLandFlags[i] = onLand ? 1 : 0;
+      if (onLand) {
         sawLandAlongRiver = true;
       }
     }
 
-    // Only apply coastal mouth fading on a TRUE terminal ocean discharge:
-    // walk backwards from sampleCount - 1 while over water so inland bays never erase downstream reaches.
-    if (sawLandAlongRiver && landFrac[sampleCount - 1] < 0.45) {
-      let terminalWaterStart = sampleCount - 1;
-      while (terminalWaterStart > 0 && landFrac[terminalWaterStart - 1] < 0.45) {
-        terminalWaterStart -= 1;
+    if (sawLandAlongRiver) {
+      // Partition spine into continuous land reaches so lakes/inland bays carved across a river
+      // merge seamlessly at every inlet and outlet instead of leaving floating river tubes in lakes.
+      const rawReaches: Array<{ startIdx: number; endIdx: number }> = [];
+      let i = 0;
+      while (i < sampleCount) {
+        if (onLandFlags[i] === 0) {
+          i += 1;
+          continue;
+        }
+        const startIdx = i;
+        while (i + 1 < sampleCount && onLandFlags[i + 1] === 1) {
+          i += 1;
+        }
+        const endIdx = i;
+        // Ignore single-sample land specks surrounded by water unless it's the only reach
+        if (endIdx > startIdx || rawReaches.length === 0) {
+          rawReaches.push({ startIdx, endIdx });
+        }
+        i += 1;
       }
-      if (terminalWaterStart > 0) {
-        coastEnterIdx = terminalWaterStart - 1;
-        mouthEndIdx = terminalWaterStart;
-        let waterDist = 0;
-        for (let i = terminalWaterStart; i < sampleCount; i += 1) {
-          waterDist += refinedDist[i] - refinedDist[i - 1];
-          seaFades[i] = smoothstep(0, 26, waterDist);
-          mouthEndIdx = i;
-          if (waterDist >= 26) {
-            break;
+
+      for (let rIdx = 0; rIdx < rawReaches.length; rIdx += 1) {
+        const { startIdx, endIdx } = rawReaches[rIdx];
+        const entersFromWater = startIdx > 0;
+        const exitsToWater = endIdx < sampleCount - 1;
+
+        let inletStartIdx = startIdx;
+        let inletLandSolidIdx = startIdx;
+        let inletCasingFadeEndIdx = startIdx;
+        if (entersFromWater) {
+          const prevReachEnd = rIdx > 0 ? rawReaches[rIdx - 1].endIdx : -1;
+          const maxWaterBackDist =
+            prevReachEnd >= 0
+              ? Math.min(18, (refinedDist[startIdx] - refinedDist[prevReachEnd]) * 0.52)
+              : 18;
+          let waterDist = 0;
+          for (let k = startIdx - 1; k >= 0; k -= 1) {
+            if (onLandFlags[k] === 1) break;
+            waterDist += refinedDist[k + 1] - refinedDist[k];
+            inletStartIdx = k;
+            seaFades[k] = Math.max(seaFades[k], smoothstep(0, 18, waterDist));
+            if (waterDist >= maxWaterBackDist) break;
+          }
+          let landDist = 0;
+          for (let k = startIdx + 1; k <= endIdx; k += 1) {
+            landDist += refinedDist[k] - refinedDist[k - 1];
+            if (landDist <= 3.5) {
+              inletLandSolidIdx = k;
+            }
+            if (landDist <= 5.0) {
+              inletCasingFadeEndIdx = k;
+            } else {
+              break;
+            }
+          }
+          if (inletLandSolidIdx === startIdx && endIdx > startIdx) {
+            inletLandSolidIdx = startIdx + 1;
+          }
+          if (inletCasingFadeEndIdx === startIdx && endIdx > startIdx) {
+            inletCasingFadeEndIdx = startIdx + 1;
           }
         }
+
+        let outletEndIdx = endIdx;
+        let outletLandStartIdx = endIdx;
+        let outletCasingFadeStartIdx = endIdx;
+        if (exitsToWater) {
+          const nextReachStart = rIdx + 1 < rawReaches.length ? rawReaches[rIdx + 1].startIdx : sampleCount;
+          const maxWaterFwdDist =
+            nextReachStart < sampleCount
+              ? Math.min(26, (refinedDist[nextReachStart] - refinedDist[endIdx]) * 0.52)
+              : 26;
+          let waterDist = 0;
+          for (let k = endIdx + 1; k < sampleCount; k += 1) {
+            if (onLandFlags[k] === 1) break;
+            waterDist += refinedDist[k] - refinedDist[k - 1];
+            outletEndIdx = k;
+            seaFades[k] = Math.max(seaFades[k], smoothstep(0, 26, waterDist));
+            if (waterDist >= maxWaterFwdDist) break;
+          }
+          let landDist = 0;
+          for (let k = endIdx - 1; k >= startIdx; k -= 1) {
+            landDist += refinedDist[k + 1] - refinedDist[k];
+            if (landDist <= 3.0) {
+              outletLandStartIdx = k;
+            }
+            if (landDist <= 5.0) {
+              outletCasingFadeStartIdx = k;
+            } else {
+              break;
+            }
+          }
+          if (outletLandStartIdx === endIdx && endIdx > startIdx) {
+            outletLandStartIdx = endIdx - 1;
+          }
+          if (outletCasingFadeStartIdx === endIdx && endIdx > startIdx) {
+            outletCasingFadeStartIdx = endIdx - 1;
+          }
+
+          if (rIdx === rawReaches.length - 1 && outletEndIdx > endIdx) {
+            coastEnterIdx = endIdx;
+            mouthEndIdx = outletEndIdx;
+          }
+        }
+
+        if (outletEndIdx > inletStartIdx) {
+          landReaches.push({
+            startIdx,
+            endIdx,
+            entersFromWater,
+            exitsToWater,
+            inletStartIdx,
+            inletLandSolidIdx,
+            inletCasingFadeEndIdx,
+            outletEndIdx,
+            outletLandStartIdx,
+            outletCasingFadeStartIdx
+          });
+        }
       }
+    } else {
+      landReaches.push({
+        startIdx: 0,
+        endIdx: sampleCount - 1,
+        entersFromWater: false,
+        exitsToWater: false,
+        inletStartIdx: 0,
+        inletLandSolidIdx: 0,
+        inletCasingFadeEndIdx: 0,
+        outletEndIdx: sampleCount - 1,
+        outletLandStartIdx: sampleCount - 1,
+        outletCasingFadeStartIdx: sampleCount - 1
+      });
     }
+  } else {
+    landReaches.push({
+      startIdx: 0,
+      endIdx: sampleCount - 1,
+      entersFromWater: false,
+      exitsToWater: false,
+      inletStartIdx: 0,
+      inletLandSolidIdx: 0,
+      inletCasingFadeEndIdx: 0,
+      outletEndIdx: sampleCount - 1,
+      outletLandStartIdx: sampleCount - 1,
+      outletCasingFadeStartIdx: sampleCount - 1
+    });
   }
 
   const spine: NaturalRiverSpinePoint[] = new Array(sampleCount);
@@ -348,11 +513,12 @@ export function buildNaturalRiverSpine(
       leftW: Math.max(minTip, rawW * bankJitterL),
       rightW: Math.max(minTip, rawW * bankJitterR),
       seaFade,
-      estuaryBoost
+      estuaryBoost,
+      onLand: onLandFlags[i] === 1
     };
   }
 
-  return { points: spine, coastEnterIdx, mouthEndIdx };
+  return { points: spine, coastEnterIdx, mouthEndIdx, landReaches, sawLandAlongRiver };
 }
 
 /**
@@ -465,49 +631,45 @@ function traceRiverRibbonPath(
   ctx.closePath();
 }
 
-function buildMouthFadeFillStyle(
+function buildSegmentLinearFade(
   ctx: CanvasRenderingContext2D,
-  spine: readonly NaturalRiverSpinePoint[],
-  coastEnterIdx: number,
-  mouthEndIdx: number,
+  p0: NaturalRiverSpinePoint,
+  p1: NaturalRiverSpinePoint,
   scaleX: number,
   scaleY: number,
-  baseHex: string,
-  baseAlpha: number,
-  stopFadeAt: number
+  hexColor: string,
+  alpha0: number,
+  alpha1: number,
+  midStop?: { offset: number; alpha: number }
 ): string | CanvasGradient | null {
-  if (
-    coastEnterIdx < 0 ||
-    mouthEndIdx <= coastEnterIdx ||
-    typeof ctx.createLinearGradient !== 'function'
-  ) {
+  if (typeof ctx.createLinearGradient !== 'function') {
     return null;
   }
-  const p0 = spine[coastEnterIdx];
-  const p1 = spine[mouthEndIdx];
   const x0 = p0.x * scaleX;
   const y0 = p0.y * scaleY;
   const x1 = p1.x * scaleX;
   const y1 = p1.y * scaleY;
-  if (Math.hypot(x1 - x0, y1 - y0) < 2) {
+  if (Math.hypot(x1 - x0, y1 - y0) < 1.5) {
     return null;
   }
   const grad = ctx.createLinearGradient(x0, y0, x1, y1);
-  grad.addColorStop(0, hexWithAlpha(baseHex, baseAlpha));
-  grad.addColorStop(clampNumber(stopFadeAt, 0.25, 1), hexWithAlpha(baseHex, 0));
+  grad.addColorStop(0, hexWithAlpha(hexColor, alpha0));
+  if (midStop) {
+    grad.addColorStop(clampNumber(midStop.offset, 0.05, 0.95), hexWithAlpha(hexColor, midStop.alpha));
+  }
+  grad.addColorStop(1, hexWithAlpha(hexColor, alpha1));
   return grad;
 }
 
-function fillRibbonWithOptionalSeaFade(
+function fillReachRibbon(
   ctx: CanvasRenderingContext2D,
   spine: readonly NaturalRiverSpinePoint[],
-  coastEnterIdx: number,
-  mouthEndIdx: number,
+  reach: RiverLandReach,
+  isCasing: boolean,
   scaleX: number,
   scaleY: number,
   hexColor: string,
   baseAlpha: number,
-  stopFadeAt: number,
   ribbonOpts: {
     expandLeftPx: (pt: NaturalRiverSpinePoint) => number;
     expandRightPx: (pt: NaturalRiverSpinePoint) => number;
@@ -519,14 +681,21 @@ function fillRibbonWithOptionalSeaFade(
     mouthExtendPx?: number;
   }
 ): void {
-  const hasSeaFade = coastEnterIdx >= 0 && mouthEndIdx > coastEnterIdx;
   const gradSupported = typeof ctx.createLinearGradient === 'function';
+  const hasInlet = reach.entersFromWater;
+  const hasOutlet = reach.exitsToWater;
 
-  if (!hasSeaFade || !gradSupported) {
+  if ((!hasInlet && !hasOutlet) || !gradSupported) {
+    const slice = isCasing
+      ? spine.slice(reach.startIdx, reach.endIdx + 1)
+      : spine.slice(reach.inletStartIdx, reach.outletEndIdx + 1);
+    if (slice.length < 2) return;
     ctx.save();
-    traceRiverRibbonPath(ctx, spine, scaleX, scaleY, {
+    traceRiverRibbonPath(ctx, slice, scaleX, scaleY, {
       ...ribbonOpts,
-      roundEndCap: true
+      pointedStart: ribbonOpts.pointedStart && reach.startIdx === 0 && !hasInlet,
+      mouthExtendPx: hasOutlet ? 0 : ribbonOpts.mouthExtendPx,
+      roundEndCap: !hasOutlet
     });
     if (baseAlpha < 1) {
       ctx.globalAlpha *= baseAlpha;
@@ -537,58 +706,170 @@ function fillRibbonWithOptionalSeaFade(
     return;
   }
 
-  // Split upstream solid land reach from coastal exit so upstream meanders never fade prematurely
-  if (coastEnterIdx > 1) {
-    const landSlice = spine.slice(0, coastEnterIdx + 1);
-    ctx.save();
-    traceRiverRibbonPath(ctx, landSlice, scaleX, scaleY, {
-      ...ribbonOpts,
-      mouthExtendPx: 0,
-      roundEndCap: false
-    });
-    if (baseAlpha < 1) {
-      ctx.globalAlpha *= baseAlpha;
+  if (isCasing) {
+    // Riverbank/valley casing stays strictly on land, tapering cleanly to 0 at shore crossings
+    const landSliceStart = reach.startIdx;
+    const landSliceEnd = reach.endIdx;
+    if (landSliceEnd <= landSliceStart) return;
+
+    const solidStart = hasInlet ? Math.min(landSliceEnd, reach.inletCasingFadeEndIdx) : landSliceStart;
+    const solidEnd = hasOutlet ? Math.max(solidStart, reach.outletCasingFadeStartIdx) : landSliceEnd;
+
+    if (hasInlet && solidStart > landSliceStart) {
+      const inletFadeSlice = spine.slice(landSliceStart, solidStart + 1);
+      if (inletFadeSlice.length >= 2) {
+        const grad = buildSegmentLinearFade(
+          ctx,
+          spine[landSliceStart],
+          spine[solidStart],
+          scaleX,
+          scaleY,
+          hexColor,
+          0,
+          baseAlpha
+        );
+        ctx.save();
+        traceRiverRibbonPath(ctx, inletFadeSlice, scaleX, scaleY, {
+          ...ribbonOpts,
+          pointedStart: false,
+          mouthExtendPx: 0,
+          roundEndCap: false
+        });
+        ctx.fillStyle = grad ?? hexColor;
+        if (!grad && baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
+        ctx.fill();
+        ctx.restore();
+      }
     }
-    ctx.fillStyle = hexColor;
-    ctx.fill();
-    ctx.restore();
+
+    if (solidEnd > solidStart) {
+      const midSlice = spine.slice(solidStart, solidEnd + 1);
+      if (midSlice.length >= 2) {
+        ctx.save();
+        traceRiverRibbonPath(ctx, midSlice, scaleX, scaleY, {
+          ...ribbonOpts,
+          pointedStart: ribbonOpts.pointedStart && solidStart === 0 && !hasInlet,
+          mouthExtendPx: hasOutlet ? 0 : ribbonOpts.mouthExtendPx,
+          roundEndCap: !hasOutlet
+        });
+        if (baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
+        ctx.fillStyle = hexColor;
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    if (hasOutlet && landSliceEnd > solidEnd) {
+      const outletFadeSlice = spine.slice(solidEnd, landSliceEnd + 1);
+      if (outletFadeSlice.length >= 2) {
+        const grad = buildSegmentLinearFade(
+          ctx,
+          spine[solidEnd],
+          spine[landSliceEnd],
+          scaleX,
+          scaleY,
+          hexColor,
+          baseAlpha,
+          0
+        );
+        ctx.save();
+        traceRiverRibbonPath(ctx, outletFadeSlice, scaleX, scaleY, {
+          ...ribbonOpts,
+          pointedStart: false,
+          mouthExtendPx: 0,
+          roundEndCap: false
+        });
+        ctx.fillStyle = grad ?? hexColor;
+        if (!grad && baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    return;
   }
 
-  const mouthStart = coastEnterIdx > 1 ? coastEnterIdx : 0;
-  const mouthSlice = spine.slice(mouthStart, mouthEndIdx + 1);
-  if (mouthSlice.length >= 2) {
-    const grad = buildMouthFadeFillStyle(
-      ctx,
-      spine,
-      coastEnterIdx,
-      mouthEndIdx,
-      scaleX,
-      scaleY,
-      hexColor,
-      baseAlpha,
-      stopFadeAt
-    );
-    ctx.save();
-    traceRiverRibbonPath(ctx, mouthSlice, scaleX, scaleY, {
-      ...ribbonOpts,
-      pointedStart: coastEnterIdx <= 1 ? ribbonOpts.pointedStart : false,
-      roundEndCap: true
-    });
-    if (grad) {
-      ctx.fillStyle = grad;
-    } else {
+  // Water fill pass: bridge across shoreline over coastline ink stroke and fade into lake/sea
+  const solidStart = hasInlet ? reach.inletLandSolidIdx : reach.startIdx;
+  const solidEnd = hasOutlet ? Math.max(solidStart, reach.outletLandStartIdx) : reach.endIdx;
+
+  if (hasInlet && solidStart > reach.inletStartIdx) {
+    const inletSlice = spine.slice(reach.inletStartIdx, solidStart + 1);
+    if (inletSlice.length >= 2) {
+      const grad = buildSegmentLinearFade(
+        ctx,
+        spine[reach.inletStartIdx],
+        spine[solidStart],
+        scaleX,
+        scaleY,
+        hexColor,
+        0,
+        baseAlpha,
+        { offset: 0.35, alpha: baseAlpha * 0.72 }
+      );
+      ctx.save();
+      traceRiverRibbonPath(ctx, inletSlice, scaleX, scaleY, {
+        ...ribbonOpts,
+        pointedStart: false,
+        mouthExtendPx: 0,
+        roundEndCap: false
+      });
+      ctx.fillStyle = grad ?? hexColor;
+      if (!grad && baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  if (solidEnd > solidStart) {
+    const midSlice = spine.slice(solidStart, solidEnd + 1);
+    if (midSlice.length >= 2) {
+      ctx.save();
+      traceRiverRibbonPath(ctx, midSlice, scaleX, scaleY, {
+        ...ribbonOpts,
+        pointedStart: ribbonOpts.pointedStart && solidStart === 0 && !hasInlet,
+        mouthExtendPx: hasOutlet ? 0 : ribbonOpts.mouthExtendPx,
+        roundEndCap: !hasOutlet
+      });
       if (baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
       ctx.fillStyle = hexColor;
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.fill();
-    ctx.restore();
+  }
+
+  if (hasOutlet && reach.outletEndIdx > solidEnd) {
+    const outletSlice = spine.slice(solidEnd, reach.outletEndIdx + 1);
+    if (outletSlice.length >= 2) {
+      const grad = buildSegmentLinearFade(
+        ctx,
+        spine[solidEnd],
+        spine[reach.outletEndIdx],
+        scaleX,
+        scaleY,
+        hexColor,
+        baseAlpha,
+        0,
+        { offset: 0.55, alpha: baseAlpha * 0.45 }
+      );
+      ctx.save();
+      traceRiverRibbonPath(ctx, outletSlice, scaleX, scaleY, {
+        ...ribbonOpts,
+        pointedStart: false,
+        mouthExtendPx: 0,
+        roundEndCap: true
+      });
+      ctx.fillStyle = grad ?? hexColor;
+      if (!grad && baseAlpha < 1) ctx.globalAlpha *= baseAlpha;
+      ctx.fill();
+      ctx.restore();
+    }
   }
 }
 
 /**
  * Renders a natural continent-style river in either full, casing-only (valley shadow & banks),
  * or fill-only (main stream, deep thalweg channel, flow highlights) pass so tributary confluences
- * unite cleanly without dividing bank lines and mouths integrate gently into coastal waters.
+ * unite cleanly without dividing bank lines and mouths integrate gently into coastal waters or lakes.
  */
 export function drawNaturalRiverToContext(
   ctx: CanvasRenderingContext2D,
@@ -598,20 +879,18 @@ export function drawNaturalRiverToContext(
   theme: MapTheme = DEFAULT_THEME,
   options?: DrawNaturalRiverOptions
 ): void {
-  const { points: spine, coastEnterIdx, mouthEndIdx } = buildNaturalRiverSpine(
+  const { points: spine, landReaches } = buildNaturalRiverSpine(
     path,
     options?.doc,
     options?.worldOrigin
   );
-  if (spine.length < 2) return;
+  if (spine.length < 2 || landReaches.length === 0) return;
 
   const pass: RiverRenderPass = options?.pass ?? 'full';
   const avgScale = (scaleX + scaleY) * 0.5;
   const baseWidthPx = Math.max(0.75, path.strokeWidthDoc * avgScale);
   const canFill = typeof ctx.fill === 'function' && typeof ctx.closePath === 'function';
   if (!canFill) return;
-
-  const seaStopsEntering = coastEnterIdx >= 0;
 
   if (pass === 'casing' || pass === 'full') {
     const recessRgb = mixHexToRgb(theme.colors.ink, theme.colors.hill, 0.36);
@@ -623,107 +902,69 @@ export function drawNaturalRiverToContext(
       .map((c) => c.toString(16).padStart(2, '0'))
       .join('')}`;
 
-    // 1. Incised valley / bank shadow carving river into surrounding terrain
-    fillRibbonWithOptionalSeaFade(
-      ctx,
-      spine,
-      coastEnterIdx,
-      mouthEndIdx,
-      scaleX,
-      scaleY,
-      recessHex,
-      0.22,
-      0.56,
-      {
+    for (const reach of landReaches) {
+      // 1. Incised valley / bank shadow carving river into surrounding terrain
+      fillReachRibbon(ctx, spine, reach, true, scaleX, scaleY, recessHex, 0.22, {
         expandLeftPx: (pt) => avgScale * (1.2 + 2.4 * pt.t),
         expandRightPx: (pt) => avgScale * (1.6 + 3.0 * pt.t),
         offsetX: clampNumber(avgScale * 0.7, 0.45, 1.6),
         offsetY: clampNumber(avgScale * 0.8, 0.5, 1.8),
         pointedStart: path.tapered,
-        mouthExtendPx: seaStopsEntering ? 0 : avgScale * 0.8
-      }
-    );
+        mouthExtendPx: reach.exitsToWater ? 0 : avgScale * 0.8
+      });
 
-    // 2. Crisp cartographic ink riverbank outline tapering softly at spring and opening at sea mouth
-    fillRibbonWithOptionalSeaFade(
-      ctx,
-      spine,
-      coastEnterIdx,
-      mouthEndIdx,
-      scaleX,
-      scaleY,
-      bankInkHex,
-      0.78,
-      0.48,
-      {
+      // 2. Crisp cartographic ink riverbank outline tapering softly at spring and opening at sea/lake
+      fillReachRibbon(ctx, spine, reach, true, scaleX, scaleY, bankInkHex, 0.78, {
         expandLeftPx: (pt) => clampNumber(avgScale * (0.55 + 0.95 * pt.t), 0.55, 2.0),
         expandRightPx: (pt) => clampNumber(avgScale * (0.62 + 1.05 * pt.t), 0.6, 2.2),
         pointedStart: path.tapered,
-        mouthExtendPx: seaStopsEntering ? 0 : avgScale * 0.35
-      }
-    );
+        mouthExtendPx: reach.exitsToWater ? 0 : avgScale * 0.35
+      });
+    }
   }
 
   if (pass === 'fill' || pass === 'full') {
-    // 1. Primary water channel
-    fillRibbonWithOptionalSeaFade(
-      ctx,
-      spine,
-      coastEnterIdx,
-      mouthEndIdx,
-      scaleX,
-      scaleY,
-      path.color,
-      1,
-      0.96,
-      {
-        expandLeftPx: () => 0,
-        expandRightPx: () => 0,
-        pointedStart: path.tapered,
-        mouthExtendPx: seaStopsEntering ? 0 : avgScale * 1.15
-      }
-    );
-
-    // 2. Deeper central thalweg channel for dimensional depth instead of flat fill
     const thalwegRgb = mixHexToRgb(path.color, theme.colors.seaBathymetry, 0.5);
     const thalwegHex = `#${thalwegRgb
       .map((c) => c.toString(16).padStart(2, '0'))
       .join('')}`;
-    fillRibbonWithOptionalSeaFade(
-      ctx,
-      spine,
-      coastEnterIdx,
-      mouthEndIdx,
-      scaleX,
-      scaleY,
-      thalwegHex,
-      0.52,
-      0.8,
-      {
+
+    for (const reach of landReaches) {
+      // 1. Primary water channel
+      fillReachRibbon(ctx, spine, reach, false, scaleX, scaleY, path.color, 1, {
+        expandLeftPx: () => 0,
+        expandRightPx: () => 0,
+        pointedStart: path.tapered,
+        mouthExtendPx: reach.exitsToWater ? 0 : avgScale * 1.15
+      });
+
+      // 2. Deeper central thalweg channel for dimensional depth instead of flat fill
+      fillReachRibbon(ctx, spine, reach, false, scaleX, scaleY, thalwegHex, 0.52, {
         widthScale: 0.54,
         centerShiftScale: -0.1,
         expandLeftPx: () => 0,
         expandRightPx: () => 0,
         pointedStart: path.tapered,
-        mouthExtendPx: seaStopsEntering ? 0 : avgScale * 0.6
-      }
-    );
+        mouthExtendPx: reach.exitsToWater ? 0 : avgScale * 0.6
+      });
+    }
 
     // 3. Delicate current flow shimmer filaments along medium/wide land reaches
     if (baseWidthPx >= 4.2 && typeof ctx.stroke === 'function') {
       const highlightRgb = mixHexToRgb(theme.colors.seaShallow, '#FAF6EC', 0.58);
       const highlightHex = rgbToRgbaString(highlightRgb, 1);
-      const startIdx = Math.floor(spine.length * 0.16);
-      const landEndLimit = coastEnterIdx >= 0 ? coastEnterIdx : Math.ceil(spine.length * 0.94);
-      const endIdx = Math.min(Math.ceil(spine.length * 0.94), landEndLimit);
 
-      if (endIdx - startIdx >= 3) {
+      for (const reach of landReaches) {
+        const minLandIdx = Math.max(reach.startIdx + 1, Math.floor(spine.length * 0.14));
+        const maxLandIdx = Math.min(reach.endIdx, Math.ceil(spine.length * 0.94));
+        if (maxLandIdx - minLandIdx < 3) continue;
+
         ctx.save();
         ctx.beginPath();
         let started = false;
-        for (let i = startIdx; i < endIdx; i += 1) {
+        for (let i = minLandIdx; i <= maxLandIdx; i += 1) {
           const p = spine[i];
-          if (p.seaFade > 0.25) break;
+          if (!p.onLand || p.seaFade > 0.25) continue;
           const avgW = (p.leftW + p.rightW) * 0.5;
           if (avgW * avgScale * 2 < 3.4) continue;
           const hx = (p.x + p.nx * avgW * 0.16) * scaleX;

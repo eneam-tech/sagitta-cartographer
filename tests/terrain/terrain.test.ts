@@ -1890,4 +1890,183 @@ describe('Terrain engine & reactive rendering', () => {
     expect(avgDelta(docHeavy)).toBeGreaterThan(avgDelta(docLight) * 1.8);
     expect(avgDelta(docLegacy)).toBeGreaterThan(avgDelta(docLight));
   });
+
+  it('renders tree-only forests without green ground paint and paints edge canopies past the forest mask', () => {
+    const doc = createEmptyDocument({ widthPx: 320, heightPx: 320, seed: 404 });
+    const { widthPx, mask, height, cover } = doc.terrain;
+
+    // Flat natural island across [40..280] x [40..280]
+    for (let y = 40; y < 280; y += 1) {
+      for (let x = 40; x < 280; x += 1) {
+        const idx = y * widthPx + x;
+        mask[idx] = 255;
+        height[idx] = 64;
+      }
+    }
+
+    const baseRenderer = new TerrainRenderer();
+    baseRenderer.renderFull(doc);
+    const bareRgba = new Uint8ClampedArray(baseRenderer.getPixelData().rgba);
+
+    // Paint forest cover across center [110..210] x [110..210]
+    for (let y = 110; y < 210; y += 1) {
+      for (let x = 110; x < 210; x += 1) {
+        cover[y * widthPx + x] = COVER_FOREST;
+      }
+    }
+
+    const forestRenderer = new TerrainRenderer();
+    forestRenderer.renderFull(doc);
+    const forestRgba = forestRenderer.getPixelData().rgba;
+
+    // 1) Some pixels inside COVER_FOREST (natural glades / gaps between trees) must retain exact bare ground color (no green floor paint!)
+    let exactBareInsideForest = 0;
+    let totalInsideForest = 0;
+    for (let y = 120; y < 200; y += 1) {
+      for (let x = 120; x < 200; x += 1) {
+        totalInsideForest += 1;
+        const off = (y * widthPx + x) * 4;
+        if (
+          forestRgba[off] === bareRgba[off] &&
+          forestRgba[off + 1] === bareRgba[off + 1] &&
+          forestRgba[off + 2] === bareRgba[off + 2]
+        ) {
+          exactBareInsideForest += 1;
+        }
+      }
+    }
+    expect(exactBareInsideForest).toBeGreaterThan(totalInsideForest * 0.08);
+    expect(exactBareInsideForest).toBeLessThan(totalInsideForest * 0.9);
+
+    // 2) Edge tree canopies & shadows spill naturally 1..3 px beyond COVER_FOREST onto adjacent COVER_NATURAL land
+    let edgeSpillPixels = 0;
+    for (let y = 104; y < 216; y += 1) {
+      for (let x = 104; x < 216; x += 1) {
+        if (cover[y * widthPx + x] !== COVER_NATURAL) continue;
+        const off = (y * widthPx + x) * 4;
+        if (
+          forestRgba[off] !== bareRgba[off] ||
+          forestRgba[off + 1] !== bareRgba[off + 1] ||
+          forestRgba[off + 2] !== bareRgba[off + 2]
+        ) {
+          edgeSpillPixels += 1;
+        }
+      }
+    }
+    expect(edgeSpillPixels).toBeGreaterThan(15);
+
+    baseRenderer.dispose();
+    forestRenderer.dispose();
+  });
+
+  it('sculpts centered single peaks, connected dragged ranges, and multi-peak wide massifs with raise', () => {
+    const makeFlatIsland = (w = 297, h = 210) => {
+      const d = createEmptyDocument({ widthPx: w, heightPx: h, seed: 505 });
+      d.terrain.mask.fill(255);
+      d.terrain.height.fill(42);
+      d.terrain.cover.fill(COVER_NATURAL);
+      return d;
+    };
+
+    const session = new TerrainStrokeSession();
+
+    // 1) Single click produces highest peak right near brush center with gentle tapering slopes (no plateau)
+    const singleDoc = makeFlatIsland();
+    const cx = singleDoc.manifest.space.width * 0.5;
+    const cy = singleDoc.manifest.space.height * 0.5;
+    for (let pass = 0; pass < 8; pass += 1) {
+      session.beginStroke(singleDoc, { tool: 'raise', diameterDoc: 160, intensity: 0.9 }, cx, cy);
+      session.commit(singleDoc);
+    }
+    const centerH = inspectCellAtDoc(singleDoc, cx, cy)!.height;
+    const midSlopeH = inspectCellAtDoc(singleDoc, cx + 42, cy)!.height;
+    const outerSlopeH = inspectCellAtDoc(singleDoc, cx + 70, cy)!.height;
+    expect(centerH).toBeGreaterThan(175);
+    expect(centerH).toBeLessThan(255);
+    expect(midSlopeH).toBeGreaterThan(outerSlopeH + 15);
+    expect(centerH).toBeGreaterThan(midSlopeH + 20);
+
+    // 2) Dragged mountain chain stays connected along spine and remains pointer-density-independent
+    const chainSparse = makeFlatIsland();
+    const chainDense = makeFlatIsland();
+    session.beginStroke(chainSparse, { tool: 'raise', diameterDoc: 130, intensity: 0.9 }, cx - 240, cy);
+    session.addPoint(chainSparse, cx + 240, cy);
+    session.commit(chainSparse);
+
+    session.beginStroke(chainDense, { tool: 'raise', diameterDoc: 130, intensity: 0.9 }, cx - 240, cy);
+    for (let i = 1; i <= 24; i += 1) {
+      session.addPoint(chainDense, cx - 240 + i * 20, cy);
+    }
+    session.commit(chainDense);
+    expect(countByteMismatches(chainSparse.terrain.height, chainDense.terrain.height)).toBe(0);
+    // Mid-spine stays elevated (> 70) connecting start and end peaks
+    expect(inspectCellAtDoc(chainSparse, cx, cy)!.height).toBeGreaterThan(70);
+
+    // 3) Wide brush (diameterDoc >= 320) sculpts multi-peak massif with strong relief variance & no 255 plateau
+    const massifDoc = makeFlatIsland(256, 256);
+    const mcx = massifDoc.manifest.space.width * 0.5;
+    const mcy = massifDoc.manifest.space.height * 0.5;
+    for (let pass = 0; pass < 10; pass += 1) {
+      session.beginStroke(massifDoc, { tool: 'raise', diameterDoc: 360, intensity: 1.0 }, mcx, mcy);
+      session.commit(massifDoc);
+    }
+    const vals: number[] = [];
+    let exact255 = 0;
+    for (let y = 96; y < 160; y += 1) {
+      for (let x = 96; x < 160; x += 1) {
+        const hv = massifDoc.terrain.height[y * 256 + x];
+        vals.push(hv);
+        if (hv === 255) exact255 += 1;
+      }
+    }
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const stdDev = Math.sqrt(vals.reduce((a, h) => a + (h - mean) ** 2, 0) / vals.length);
+    expect(Math.max(...vals)).toBeGreaterThan(200);
+    expect(stdDev).toBeGreaterThan(15);
+    expect(exact255 / vals.length).toBeLessThan(0.15);
+  });
+
+  it('keeps wide raise drags under 150 ms on 1754x1240 and guarantees 256x256 seam parity on urban water', () => {
+    const doc = createEmptyDocument({ widthPx: 1754, heightPx: 1240, seed: 404 });
+    doc.terrain.mask.fill(255);
+    doc.terrain.height.fill(44);
+    doc.terrain.cover.fill(COVER_NATURAL);
+
+    const session = new TerrainStrokeSession();
+    const startMs = performance.now();
+    session.beginStroke(doc, { tool: 'raise', diameterDoc: 260, intensity: 0.9 }, 400, 620);
+    for (let x = 440; x <= 1600; x += 40) {
+      session.addPoint(doc, x, 620 + Math.sin(x * 0.008) * 60);
+    }
+    const commitRes = session.commit(doc);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(commitRes).not.toBeNull();
+    expect(elapsedMs).toBeLessThan(150);
+
+    // Urban water 256x256 chunk seam parity
+    const cityDoc = createEmptyDocument({ kind: 'city', widthPx: 512, heightPx: 384, seed: 909 });
+    for (let y = 0; y < 384; y += 1) {
+      for (let x = 0; x < 512; x += 1) {
+        if (Math.hypot(x - 256, y - 192) < 68) {
+          cityDoc.terrain.mask[y * 512 + x] = 0;
+          cityDoc.terrain.height[y * 512 + x] = 0;
+        }
+      }
+    }
+    const fullRenderer = new TerrainRenderer();
+    fullRenderer.renderFull(cityDoc);
+    const fullRgba = new Uint8ClampedArray(fullRenderer.getPixelData().rgba);
+
+    const regionRenderer = new TerrainRenderer();
+    regionRenderer.renderFull(cityDoc);
+    const dirty = session.beginStroke(cityDoc, { tool: 'water', diameterDoc: 110, intensity: 1 }, 1480, 900);
+    session.commit(cityDoc);
+    fullRenderer.renderFull(cityDoc);
+    if (dirty) {
+      regionRenderer.renderRegion(cityDoc, dirty);
+    }
+    expect(countByteMismatches(fullRenderer.getPixelData().rgba, regionRenderer.getPixelData().rgba)).toBe(0);
+    expect(fullRgba.length).toBe(512 * 384 * 4);
+  });
 });

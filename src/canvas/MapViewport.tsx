@@ -661,6 +661,13 @@ export function MapViewport({
       const terrainShape = terrainShapeRef.current;
       if (!terrainLayer || !terrainShape) return;
       terrainLayer.batchDraw();
+      const activeTool = effectiveToolRef.current;
+      if (activeTool === 'water' || activeTool === 'land') {
+        const objects = store.getDocument().manifest.objects;
+        if (objects.some((o) => o.type === 'path' && (o.kind === 'river' || o.kind === 'canal'))) {
+          objectsLayerRef.current?.batchDraw();
+        }
+      }
     });
 
     return () => {

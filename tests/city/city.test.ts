@@ -29,7 +29,8 @@ import {
   findSnapPointForPathKind,
   findSnapPointOnUrbanPaths,
   getPathWorldPoints,
-  sampleLandMaskAtDoc
+  sampleLandMaskAtDoc,
+  segmentIntersection
 } from '../../src/city/geometry';
 import {
   findBuildingsInBrushStroke,
@@ -916,6 +917,133 @@ describe('Modalità Urbana / Città (kind: "city")', () => {
         if (wallStyle === 'bastion') {
           expect(ops.filter((o) => o.op === 'fill').length).toBeGreaterThanOrEqual(4);
         }
+      }
+    }
+  });
+
+  it('connette due reti organiche adiacenti, genera edifici grandi negli isolati e valida i 4 preset di città', () => {
+    const doc = createEmptyDocument({ kind: 'city', seed: 3141 });
+
+    // 1. Prima rete organica con auto-popolamento edifici
+    const net1 = generateStreetGridInRect(
+      doc,
+      { x: 240, y: 260, width: 640, height: 520 },
+      {
+        style: 'organic',
+        spacingDoc: 112,
+        angleDeg: 8,
+        autoFillBuildings: true,
+        districtPreset: 'residential',
+        density: 0.85,
+        buildingScale: 1,
+        irregularity: 0.3,
+        seed: 101
+      }
+    );
+    const roads1 = net1.filter((o): o is PathObject => o.type === 'path');
+    const bldgs1 = net1.filter((o) => o.type === 'building');
+    expect(roads1.length).toBeGreaterThanOrEqual(6);
+    expect(bldgs1.length).toBeGreaterThanOrEqual(10);
+    // Verifica presenza di almeno un edificio grande (anchor) oltre alle casette ordinarie
+    expect(bldgs1.some((b) => b.width >= 52 || b.height >= 52)).toBe(true);
+
+    doc.manifest.objects.push(...net1);
+
+    // 2. Seconda rete organica adiacente/leggermente sovrapposta: deve intersecarsi con la prima
+    const net2 = generateStreetGridInRect(
+      doc,
+      { x: 860, y: 260, width: 640, height: 520 },
+      {
+        style: 'organic',
+        spacingDoc: 112,
+        angleDeg: -10,
+        autoFillBuildings: true,
+        districtPreset: 'market-quarter',
+        density: 0.82,
+        buildingScale: 1,
+        irregularity: 0.3,
+        seed: 202
+      }
+    );
+    const roads2 = net2.filter((o): o is PathObject => o.type === 'path');
+    expect(roads2.length).toBeGreaterThanOrEqual(6);
+
+    let junctionCount = 0;
+    for (const r2 of roads2) {
+      const pts2 = getPathWorldPoints(r2);
+      const endpoints = [
+        { x: pts2[0], y: pts2[1] },
+        { x: pts2[pts2.length - 2], y: pts2[pts2.length - 1] }
+      ];
+      for (const ep of endpoints) {
+        let touched = false;
+        for (const r1 of roads1) {
+          const pts1 = getPathWorldPoints(r1);
+          for (let i = 0; i < pts1.length / 2 - 1; i += 1) {
+            const hit = distPointToSegment(
+              ep.x,
+              ep.y,
+              pts1[i * 2],
+              pts1[i * 2 + 1],
+              pts1[i * 2 + 2],
+              pts1[i * 2 + 3]
+            );
+            if (hit.dist <= 3.5) {
+              touched = true;
+              break;
+            }
+          }
+          if (touched) break;
+        }
+        if (touched) junctionCount += 1;
+      }
+      // Also count mid-segment intersections where roads2 cross roads1
+      for (const r1 of roads1) {
+        const pts1 = getPathWorldPoints(r1);
+        for (let i = 0; i < pts2.length / 2 - 1; i += 1) {
+          for (let j = 0; j < pts1.length / 2 - 1; j += 1) {
+            if (
+              segmentIntersection(
+                pts2[i * 2],
+                pts2[i * 2 + 1],
+                pts2[i * 2 + 2],
+                pts2[i * 2 + 3],
+                pts1[j * 2],
+                pts1[j * 2 + 1],
+                pts1[j * 2 + 2],
+                pts1[j * 2 + 3]
+              )
+            ) {
+              junctionCount += 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+    expect(junctionCount).toBeGreaterThanOrEqual(2);
+
+    // 3. Tutti i 4 preset procedurali di città: nessun edificio in acqua
+    const emptyCity = createEmptyDocument({ kind: 'city' });
+    for (const preset of CITY_GENERATOR_PRESETS) {
+      const res = generateProceduralCity(emptyCity, {
+        preset: preset.id,
+        seed: 5511,
+        citySizePercent: preset.defaultSizePercent,
+        densityPercent: preset.defaultDensityPercent,
+        waterfront: preset.defaultWaterfront,
+        hasWalls: preset.defaultHasWalls
+      });
+      const cityCheckDoc = {
+        ...emptyCity,
+        terrain: res.terrain,
+        theme: res.theme,
+        manifest: { ...emptyCity.manifest, objects: res.objects }
+      };
+      const buildings = res.objects.filter((o) => o.type === 'building');
+      expect(buildings.length).toBeGreaterThanOrEqual(12);
+      for (const b of buildings) {
+        expect(sampleLandMaskAtDoc(cityCheckDoc, b.x, b.y)).toBe(true);
       }
     }
   });

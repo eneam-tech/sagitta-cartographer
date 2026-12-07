@@ -53,7 +53,7 @@ import {
 } from '../../src/objects';
 import { getPathKindDefaults } from '../../src/objects/objectCommands';
 import { drawPathToContext } from '../../src/render/objectMetrics';
-import { getRiverWorldSpinePoints } from '../../src/render/riverRenderer';
+import { buildNaturalRiverSpine, getRiverWorldSpinePoints } from '../../src/render/riverRenderer';
 import { EditorStore } from '../../src/state/editorStore';
 import { TerrainRenderer, TerrainStrokeSession, inspectCellAtDoc, isPointOnLand } from '../../src/terrain';
 import { commitInlineLabelSession } from '../../src/ui/InlineLabelEditor';
@@ -1427,5 +1427,29 @@ describe('POI, labels, object commands, z-order, and Spec §11 interactions', ()
     drawPathToContext(makeCtx(true), coastRiver, 1, 1, doc.theme, { pass: 'full', doc });
     expect(recorderOps).toContain('createLinearGradient');
     expect(recorderOps.filter((o) => o === 'fill').length).toBeGreaterThanOrEqual(6);
+
+    // 3. River crossed by a mid-stream lake splits into 2 land reaches with inlet/outlet gradients
+    for (let y = 0; y < doc.terrain.heightPx; y += 1) {
+      for (let x = 0; x < doc.terrain.widthPx; x += 1) {
+        const docX = ((x + 0.5) / doc.terrain.widthPx) * doc.manifest.space.width;
+        const docY = ((y + 0.5) / doc.terrain.heightPx) * doc.manifest.space.height;
+        const inLake = Math.hypot(docX - 900, docY - 320) < 130;
+        doc.terrain.mask[y * doc.terrain.widthPx + x] = inLake ? 0 : 255;
+      }
+    }
+    const lakeRiver = createPathObject({
+      id: 'mid-lake-river-test',
+      kind: 'river',
+      points: [220, 320, 900, 320, 1620, 320],
+      theme: doc.theme
+    });
+    const lakeSpine = buildNaturalRiverSpine(lakeRiver, doc);
+    expect(lakeSpine.landReaches).toHaveLength(2);
+    expect(lakeSpine.landReaches[0].exitsToWater).toBe(true);
+    expect(lakeSpine.landReaches[1].entersFromWater).toBe(true);
+
+    recorderOps.length = 0;
+    drawPathToContext(makeCtx(true), lakeRiver, 1, 1, doc.theme, { pass: 'full', doc });
+    expect(recorderOps).toContain('createLinearGradient');
   });
 });

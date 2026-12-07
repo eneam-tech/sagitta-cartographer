@@ -1021,7 +1021,7 @@ export class EditorStore {
   private streetStrokeWidthDoc = 10;
   private streetSnapEnabled = true;
   private streetGridStyle: StreetGridStyle = 'orthogonal';
-  private streetGridSpacingDoc = 96;
+  private streetGridSpacingDoc = 112;
   private streetGridAngleDeg = 0;
   private streetGridAutoFill = true;
 

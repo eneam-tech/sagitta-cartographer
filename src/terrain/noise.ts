@@ -75,17 +75,27 @@ export function fastOrganicNoise2D(seed: number, x: number, y: number): number {
   return n0 * 0.67 + n1 * 0.33;
 }
 
+export function smoothMax(a: number, b: number, k: number): number {
+  if (k <= 0) return a > b ? a : b;
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return (a > b ? a : b) + h * h * k * 0.25;
+}
+
 export function fbm2D(seed: number, x: number, y: number, octaves = 3): number {
   let sum = 0;
   let amp = 0.5;
-  let freq = 1.0;
+  let px = x;
+  let py = y;
   let norm = 0;
   let octSeed = seed >>> 0;
 
   for (let i = 0; i < octaves; i += 1) {
-    sum += valueNoise2D(octSeed, x * freq, y * freq) * amp;
+    sum += valueNoise2D(octSeed, px, py) * amp;
     norm += amp;
-    freq *= 2.03;
+    const rx = 0.8 * px - 0.6 * py;
+    const ry = 0.6 * px + 0.8 * py;
+    px = rx * 2.03;
+    py = ry * 2.03;
     amp *= 0.5;
     octSeed = (octSeed + 0x9e3779b9) >>> 0;
   }
@@ -100,19 +110,23 @@ export function ridgedNoise2D(seed: number, x: number, y: number): number {
 
 export function ridgedFbm2D(seed: number, x: number, y: number, octaves = 4): number {
   let sum = 0;
-  let freq = 1.0;
+  let px = x;
+  let py = y;
   let amp = 0.5;
   let norm = 0;
   let weight = 1.0;
   let octSeed = seed >>> 0;
 
   for (let i = 0; i < octaves; i += 1) {
-    let signal = ridgedNoise2D(octSeed, x * freq, y * freq);
+    let signal = ridgedNoise2D(octSeed, px, py);
     signal *= weight;
     weight = Math.min(1, Math.max(0.22, signal * 1.8));
     sum += signal * amp;
     norm += amp;
-    freq *= 2.07;
+    const rx = 0.8 * px - 0.6 * py;
+    const ry = 0.6 * px + 0.8 * py;
+    px = rx * 2.07;
+    py = ry * 2.07;
     amp *= 0.5;
     octSeed = (octSeed + 0x9e3779b9) >>> 0;
   }

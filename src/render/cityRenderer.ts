@@ -1,12 +1,14 @@
-import { getCityThemePalette } from '../city/geometry';
+import { getCityThemePalette, sampleLandMaskAtDoc } from '../city/geometry';
 import { clampNumber } from '../model/coordinates';
 import {
   BuildingObject,
   BuildingRenderStyle,
+  MapDocument,
   PathObject,
   PlazaObject
 } from '../model/document';
 import { MapTheme } from '../theme/theme';
+import { RiverWorldOrigin } from './riverRenderer';
 import { drawArchitecturalWallToContext } from './wallRenderer';
 
 function parseHexRgb(hex: string): [number, number, number] {
@@ -601,7 +603,8 @@ export function drawUrbanPathSegmentsToContext(
   scaleX: number,
   scaleY: number,
   pass: 'full' | 'casing' | 'fill' = 'full',
-  wallCasingPhase: 'shadow' | 'ink' | 'both' = 'both'
+  wallCasingPhase: 'shadow' | 'ink' | 'both' = 'both',
+  context?: { doc?: MapDocument; worldOrigin?: RiverWorldOrigin }
 ): boolean {
   if (
     path.kind !== 'avenue' &&
@@ -647,36 +650,145 @@ export function drawUrbanPathSegmentsToContext(
   }
 
   if (path.kind === 'canal') {
-    if (pass === 'casing' || pass === 'full') {
-      // Masonry embankment along canal edges
-      traceLine();
-      ctx.strokeStyle = palette?.wallStone ?? '#6E665C';
-      ctx.lineWidth = baseWidthPx + Math.max(2.6, avgScale * 3.2);
-      ctx.stroke();
+    const doc = context?.doc;
+    let canalPts: readonly number[] = pts;
+    let hasLandWaterTransition = false;
+    let landSlices: number[][] | null = null;
+    let fillSlices: number[][] | null = null;
 
-      // Dark ink inner rim
-      traceLine();
-      ctx.strokeStyle = inkColor;
-      ctx.lineWidth = baseWidthPx + Math.max(0.8, avgScale * 0.9);
-      ctx.stroke();
+    if (doc && vertexCount >= 2) {
+      const origin = context?.worldOrigin ?? {
+        x: path.x,
+        y: path.y,
+        rotationDeg: path.rotationDeg
+      };
+      const rad = (origin.rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+
+      // Resample canal locally every ~4 u to detect exact harbor/river shoreline entry
+      const sampled: number[] = [pts[0], pts[1]];
+      for (let i = 0; i < vertexCount - 1; i += 1) {
+        const ax = pts[i * 2];
+        const ay = pts[i * 2 + 1];
+        const bx = pts[(i + 1) * 2];
+        const by = pts[(i + 1) * 2 + 1];
+        const segLen = Math.hypot(bx - ax, by - ay);
+        const steps = Math.max(1, Math.ceil(segLen / 4.5));
+        for (let s = 1; s <= steps; s += 1) {
+          const t = s / steps;
+          sampled.push(ax + (bx - ax) * t, ay + (by - ay) * t);
+        }
+      }
+      const sCount = Math.floor(sampled.length / 2);
+      const onLand = new Uint8Array(sCount);
+      let anyLand = false;
+      let anyWater = false;
+      for (let i = 0; i < sCount; i += 1) {
+        const lx = sampled[i * 2];
+        const ly = sampled[i * 2 + 1];
+        const wx = origin.x + lx * cos - ly * sin;
+        const wy = origin.y + lx * sin + ly * cos;
+        const land = sampleLandMaskAtDoc(doc, wx, wy);
+        onLand[i] = land ? 1 : 0;
+        if (land) anyLand = true;
+        else anyWater = true;
+      }
+
+      if (anyLand && anyWater) {
+        hasLandWaterTransition = true;
+        canalPts = sampled;
+        landSlices = [];
+        fillSlices = [];
+
+        let i = 0;
+        while (i < sCount) {
+          if (onLand[i] === 0) {
+            i += 1;
+            continue;
+          }
+          const start = i;
+          while (i + 1 < sCount && onLand[i + 1] === 1) {
+            i += 1;
+          }
+          const end = i;
+          if (end > start) {
+            landSlices.push(sampled.slice(start * 2, (end + 1) * 2));
+            let fStart = start;
+            if (start > 0) {
+              let backD = 0;
+              for (let k = start - 1; k >= 0; k -= 1) {
+                if (onLand[k] === 1) break;
+                backD += Math.hypot(sampled[(k + 1) * 2] - sampled[k * 2], sampled[(k + 1) * 2 + 1] - sampled[k * 2 + 1]);
+                fStart = k;
+                if (backD >= 12) break;
+              }
+            }
+            let fEnd = end;
+            if (end < sCount - 1) {
+              let fwdD = 0;
+              for (let k = end + 1; k < sCount; k += 1) {
+                if (onLand[k] === 1) break;
+                fwdD += Math.hypot(sampled[k * 2] - sampled[(k - 1) * 2], sampled[k * 2 + 1] - sampled[(k - 1) * 2 + 1]);
+                fEnd = k;
+                if (fwdD >= 12) break;
+              }
+            }
+            fillSlices.push(sampled.slice(fStart * 2, (fEnd + 1) * 2));
+          }
+          i += 1;
+        }
+      }
+    }
+
+    const traceSlice = (slice: readonly number[]) => {
+      const sc = Math.floor(slice.length / 2);
+      ctx.beginPath();
+      ctx.moveTo(slice[0] * scaleX, slice[1] * scaleY);
+      for (let i = 1; i < sc; i += 1) {
+        ctx.lineTo(slice[i * 2] * scaleX, slice[i * 2 + 1] * scaleY);
+      }
+    };
+
+    const casingPolys = hasLandWaterTransition && landSlices ? landSlices : [canalPts];
+    const fillPolys = hasLandWaterTransition && fillSlices ? fillSlices : [canalPts];
+
+    if (pass === 'casing' || pass === 'full') {
+      for (const poly of casingPolys) {
+        if (poly.length < 4) continue;
+        // Masonry embankment along canal edges on land
+        traceSlice(poly);
+        ctx.strokeStyle = palette?.wallStone ?? '#6E665C';
+        ctx.lineWidth = baseWidthPx + Math.max(2.6, avgScale * 3.2);
+        ctx.stroke();
+
+        // Dark ink inner rim
+        traceSlice(poly);
+        ctx.strokeStyle = inkColor;
+        ctx.lineWidth = baseWidthPx + Math.max(0.8, avgScale * 0.9);
+        ctx.stroke();
+      }
     }
 
     if (pass === 'fill' || pass === 'full') {
-      // Water channel core
-      traceLine();
-      ctx.strokeStyle = path.color || palette?.canalWater || '#5F939C';
-      ctx.lineWidth = baseWidthPx;
-      ctx.stroke();
-
-      // Gentle highlight center filament
-      if (baseWidthPx >= 5) {
-        ctx.save();
-        ctx.globalAlpha *= 0.25;
-        traceLine();
-        ctx.strokeStyle = '#EAF6F6';
-        ctx.lineWidth = Math.max(1, baseWidthPx * 0.25);
+      for (const poly of fillPolys) {
+        if (poly.length < 4) continue;
+        // Water channel core (extending slightly across harbor mouth to cover coastal ink)
+        traceSlice(poly);
+        ctx.strokeStyle = path.color || palette?.canalWater || '#5F939C';
+        ctx.lineWidth = baseWidthPx;
         ctx.stroke();
-        ctx.restore();
+
+        // Gentle highlight center filament
+        if (baseWidthPx >= 5) {
+          ctx.save();
+          ctx.globalAlpha *= 0.25;
+          traceSlice(poly);
+          ctx.strokeStyle = '#EAF6F6';
+          ctx.lineWidth = Math.max(1, baseWidthPx * 0.25);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
     return true;

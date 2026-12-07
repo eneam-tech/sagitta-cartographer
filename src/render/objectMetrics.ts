@@ -260,7 +260,11 @@ export function drawPathToContext(
       scaleX,
       scaleY,
       pass,
-      options?.wallCasingPhase ?? 'both'
+      options?.wallCasingPhase ?? 'both',
+      {
+        doc: options?.doc,
+        worldOrigin: options?.worldOrigin
+      }
     )
   ) {
     ctx.restore();
