@@ -4,9 +4,12 @@ import { HistoryCommand } from '../model/commands';
 import { clampNumber } from '../model/coordinates';
 import {
   AssetManifestEntry,
+  BuildingBlockStyle,
+  BuildingMaterial,
   BuildingObject,
   BuildingRenderStyle,
   BuildingShape,
+  BuildingWealthTier,
   DEFAULT_LAYER_BUILDINGS_ID,
   DEFAULT_LAYER_VECTORS_ID,
   LabelObject,
@@ -116,27 +119,54 @@ export function areMapObjectsEqual(a: MapObject, b: MapObject): boolean {
     return true;
   }
   if (a.type === 'building' && b.type === 'building') {
-    return (
-      a.shape === b.shape &&
-      a.width === b.width &&
-      a.height === b.height &&
-      a.roofColor === b.roofColor &&
-      (a.wallColor ?? undefined) === (b.wallColor ?? undefined) &&
-      (a.roofAngleDeg ?? undefined) === (b.roofAngleDeg ?? undefined) &&
-      (a.renderStyle ?? undefined) === (b.renderStyle ?? undefined) &&
-      (a.districtTag ?? undefined) === (b.districtTag ?? undefined) &&
-      (a.seed ?? undefined) === (b.seed ?? undefined)
-    );
+    if (
+      a.shape !== b.shape ||
+      a.width !== b.width ||
+      a.height !== b.height ||
+      a.roofColor !== b.roofColor ||
+      (a.wallColor ?? undefined) !== (b.wallColor ?? undefined) ||
+      (a.roofAngleDeg ?? undefined) !== (b.roofAngleDeg ?? undefined) ||
+      (a.renderStyle ?? undefined) !== (b.renderStyle ?? undefined) ||
+      (a.districtTag ?? undefined) !== (b.districtTag ?? undefined) ||
+      (a.seed ?? undefined) !== (b.seed ?? undefined) ||
+      (a.blockStyle ?? undefined) !== (b.blockStyle ?? undefined) ||
+      (a.wealthTier ?? undefined) !== (b.wealthTier ?? undefined) ||
+      (a.material ?? undefined) !== (b.material ?? undefined)
+    ) {
+      return false;
+    }
+    const polyA = a.polygon ?? [];
+    const polyB = b.polygon ?? [];
+    if (polyA.length !== polyB.length) return false;
+    for (let i = 0; i < polyA.length; i += 1) {
+      if (polyA[i] !== polyB[i]) return false;
+    }
+    const courtA = a.courtyardPolygon ?? [];
+    const courtB = b.courtyardPolygon ?? [];
+    if (courtA.length !== courtB.length) return false;
+    for (let i = 0; i < courtA.length; i += 1) {
+      if (courtA[i] !== courtB[i]) return false;
+    }
+    return true;
   }
   if (a.type === 'plaza' && b.type === 'plaza') {
-    return (
-      a.shape === b.shape &&
-      a.width === b.width &&
-      a.height === b.height &&
-      a.fillColor === b.fillColor &&
-      a.borderColor === b.borderColor &&
-      a.centerpiece === b.centerpiece
-    );
+    if (
+      a.shape !== b.shape ||
+      a.width !== b.width ||
+      a.height !== b.height ||
+      a.fillColor !== b.fillColor ||
+      a.borderColor !== b.borderColor ||
+      a.centerpiece !== b.centerpiece
+    ) {
+      return false;
+    }
+    const polyA = a.polygon ?? [];
+    const polyB = b.polygon ?? [];
+    if (polyA.length !== polyB.length) return false;
+    for (let i = 0; i < polyA.length; i += 1) {
+      if (polyA[i] !== polyB[i]) return false;
+    }
+    return true;
   }
   return false;
 }
@@ -159,6 +189,7 @@ export const CITY_PATH_KIND_OPTIONS: ReadonlyArray<{
   { kind: 'road', label: 'Via' },
   { kind: 'alley', label: 'Vicolo' },
   { kind: 'canal', label: 'Canale' },
+  { kind: 'river', label: 'Fiume' },
   { kind: 'wall', label: 'Mura' }
 ];
 
@@ -192,6 +223,8 @@ export function getBuildingShapeLabel(shape: BuildingShape): string {
       return 'Tempio / Cattedrale';
     case 'market':
       return 'Mercato coperto';
+    case 'polygon':
+      return 'Isolato / Lotto';
     default:
       return 'Edificio';
   }
@@ -205,6 +238,8 @@ export function getPlazaShapeLabel(shape: PlazaShape): string {
       return 'Piazza circolare';
     case 'octagon':
       return 'Piazza ottagonale';
+    case 'polygon':
+      return 'Piazza poligonale';
     default:
       return 'Piazza';
   }
@@ -226,6 +261,13 @@ export function getDefaultObjectLabel(obj: MapObject): string {
     return getPathKindLabel(obj.kind);
   }
   if (obj.type === 'building') {
+    if (obj.blockStyle === 'field') return 'Campo coltivato';
+    if (obj.blockStyle === 'sawmill') return 'Segheria';
+    if (obj.blockStyle === 'workshop') return 'Opificio';
+    if (obj.blockStyle === 'bank') return 'Banca / Palazzo';
+    if (obj.blockStyle === 'burgage-lot') return 'Lotto residenziale';
+    if (obj.blockStyle === 'haussmann') return 'Isolato parigino';
+    if (obj.blockStyle === 'monument') return 'Complesso monumentale';
     return getBuildingShapeLabel(obj.shape);
   }
   if (obj.type === 'plaza') {
@@ -1125,6 +1167,11 @@ export interface CreateBuildingObjectOptions {
   renderStyle?: BuildingRenderStyle;
   districtTag?: string;
   seed?: number;
+  polygon?: number[];
+  courtyardPolygon?: number[];
+  blockStyle?: BuildingBlockStyle;
+  wealthTier?: BuildingWealthTier;
+  material?: BuildingMaterial;
 }
 
 export function createBuildingObject(options: CreateBuildingObjectOptions): BuildingObject {
@@ -1143,8 +1190,95 @@ export function createBuildingObject(options: CreateBuildingObjectOptions): Buil
     ...(options.roofAngleDeg !== undefined ? { roofAngleDeg: options.roofAngleDeg } : {}),
     ...(options.renderStyle ? { renderStyle: options.renderStyle } : {}),
     ...(options.districtTag ? { districtTag: options.districtTag } : {}),
-    ...(options.seed !== undefined ? { seed: options.seed } : {})
+    ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    ...(options.polygon && options.polygon.length >= 6
+      ? { polygon: options.polygon.map((c) => Number(c.toFixed(2))) }
+      : {}),
+    ...(options.courtyardPolygon && options.courtyardPolygon.length >= 6
+      ? { courtyardPolygon: options.courtyardPolygon.map((c) => Number(c.toFixed(2))) }
+      : {}),
+    ...(options.blockStyle ? { blockStyle: options.blockStyle } : {}),
+    ...(options.wealthTier !== undefined ? { wealthTier: options.wealthTier } : {}),
+    ...(options.material ? { material: options.material } : {})
   };
+}
+
+export interface CreatePolygonBuildingOptions {
+  id?: string;
+  layerId?: string;
+  roofColor: string;
+  wallColor?: string;
+  renderStyle?: BuildingRenderStyle;
+  districtTag?: string;
+  seed?: number;
+  courtyardWorld?: readonly number[];
+  blockStyle?: BuildingBlockStyle;
+  wealthTier?: BuildingWealthTier;
+  material?: BuildingMaterial;
+}
+
+export function createPolygonBuildingObject(
+  worldOuter: readonly number[],
+  options: CreatePolygonBuildingOptions
+): BuildingObject {
+  const count = Math.floor(worldOuter.length / 2);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < count; i += 1) {
+    const px = worldOuter[i * 2];
+    const py = worldOuter[i * 2 + 1];
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  const cx = Number(((minX + maxX) * 0.5).toFixed(2));
+  const cy = Number(((minY + maxY) * 0.5).toFixed(2));
+  const width = Math.max(8, Number((maxX - minX).toFixed(2)));
+  const height = Math.max(8, Number((maxY - minY).toFixed(2)));
+
+  const localOuter: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    localOuter.push(
+      Number((worldOuter[i * 2] - cx).toFixed(2)),
+      Number((worldOuter[i * 2 + 1] - cy).toFixed(2))
+    );
+  }
+
+  let localCourt: number[] | undefined;
+  if (options.courtyardWorld && options.courtyardWorld.length >= 6) {
+    const cCount = Math.floor(options.courtyardWorld.length / 2);
+    localCourt = [];
+    for (let i = 0; i < cCount; i += 1) {
+      localCourt.push(
+        Number((options.courtyardWorld[i * 2] - cx).toFixed(2)),
+        Number((options.courtyardWorld[i * 2 + 1] - cy).toFixed(2))
+      );
+    }
+  }
+
+  return createBuildingObject({
+    id: options.id,
+    layerId: options.layerId,
+    shape: 'polygon',
+    x: cx,
+    y: cy,
+    width,
+    height,
+    rotationDeg: 0,
+    roofColor: options.roofColor,
+    wallColor: options.wallColor,
+    renderStyle: options.renderStyle,
+    districtTag: options.districtTag,
+    seed: options.seed,
+    polygon: localOuter,
+    courtyardPolygon: localCourt,
+    blockStyle: options.blockStyle,
+    wealthTier: options.wealthTier,
+    material: options.material
+  });
 }
 
 export interface CreatePlazaObjectOptions {
@@ -1159,6 +1293,7 @@ export interface CreatePlazaObjectOptions {
   fillColor: string;
   borderColor: string;
   centerpiece: PlazaCenterpiece;
+  polygon?: number[];
 }
 
 export function createPlazaObject(options: CreatePlazaObjectOptions): PlazaObject {
@@ -1174,8 +1309,49 @@ export function createPlazaObject(options: CreatePlazaObjectOptions): PlazaObjec
     rotationDeg: normalizeRotationDeg(options.rotationDeg ?? 0),
     fillColor: options.fillColor,
     borderColor: options.borderColor,
-    centerpiece: options.centerpiece
+    centerpiece: options.centerpiece,
+    ...(options.polygon && options.polygon.length >= 6
+      ? { polygon: options.polygon.map((c) => Number(c.toFixed(2))) }
+      : {})
   };
+}
+
+export function createPolygonPlazaObject(
+  worldOuter: readonly number[],
+  options: Omit<CreatePlazaObjectOptions, 'shape' | 'x' | 'y' | 'width' | 'height' | 'polygon'>
+): PlazaObject {
+  const count = Math.floor(worldOuter.length / 2);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < count; i += 1) {
+    const px = worldOuter[i * 2];
+    const py = worldOuter[i * 2 + 1];
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  const cx = Number(((minX + maxX) * 0.5).toFixed(2));
+  const cy = Number(((minY + maxY) * 0.5).toFixed(2));
+  const localPoly: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    localPoly.push(
+      Number((worldOuter[i * 2] - cx).toFixed(2)),
+      Number((worldOuter[i * 2 + 1] - cy).toFixed(2))
+    );
+  }
+  return createPlazaObject({
+    ...options,
+    shape: 'polygon',
+    x: cx,
+    y: cy,
+    width: Math.max(20, maxX - minX),
+    height: Math.max(20, maxY - minY),
+    rotationDeg: 0,
+    polygon: localPoly
+  });
 }
 
 /**

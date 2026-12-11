@@ -13,6 +13,7 @@ import { MapTheme, getFontSpec } from '../theme/theme';
 import {
   drawBuildingToContext,
   drawPlazaToContext,
+  drawUrbanBridgesForPath,
   drawUrbanPathSegmentsToContext
 } from './cityRenderer';
 import {
@@ -316,6 +317,10 @@ export function drawPathToContext(
       ctx.strokeStyle = path.color;
       ctx.lineWidth = baseWidthPx;
       ctx.stroke();
+      drawUrbanBridgesForPath(ctx, path, pts, theme, scaleX, scaleY, {
+        doc: options?.doc,
+        worldOrigin: options?.worldOrigin
+      });
     }
     ctx.restore();
     return;

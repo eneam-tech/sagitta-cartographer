@@ -1,10 +1,16 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { getCityThemePalette } from '../city/geometry';
+import {
+  getCityThemePalette,
+  getMaterialStyle,
+  getWealthTierPalette
+} from '../city/geometry';
 import { clampNumber } from '../model/coordinates';
 import {
+  BuildingMaterial,
   BuildingObject,
   BuildingRenderStyle,
   BuildingShape,
+  BuildingWealthTier,
   LabelObject,
   MapObject,
   PathObject,
@@ -710,28 +716,158 @@ function BuildingInspectorFields({
     commitObjectUpdate(store, building, next, actionLabel);
   };
 
+  const scalePolygonBuildingDim = (axis: 'x' | 'y', nextVal: number) => {
+    const prevVal = axis === 'x' ? building.width : building.height;
+    const factor = prevVal > 0 ? nextVal / prevVal : 1;
+    const scalePts = (pts?: readonly number[]) =>
+      pts && pts.length >= 6
+        ? pts.map((c, idx) =>
+            Number((c * ((axis === 'x' && idx % 2 === 0) || (axis === 'y' && idx % 2 === 1) ? factor : 1)).toFixed(2))
+          )
+        : undefined;
+    commitBuildingPatch(
+      {
+        ...(axis === 'x' ? { width: nextVal } : { height: nextVal }),
+        ...(building.polygon ? { polygon: scalePts(building.polygon) } : {}),
+        ...(building.courtyardPolygon
+          ? { courtyardPolygon: scalePts(building.courtyardPolygon) }
+          : {})
+      },
+      'Ridimensiona edificio'
+    );
+  };
+
+  const isPolygonBuilding = building.shape === 'polygon';
+  const showWealthControls =
+    building.shape === 'rect' ||
+    building.shape === 'l-shape' ||
+    building.shape === 'courtyard' ||
+    building.blockStyle === 'haussmann' ||
+    building.blockStyle === 'burgage-lot';
+  const showMaterialControls =
+    building.shape === 'cathedral' ||
+    building.shape === 'tower' ||
+    building.shape === 'market' ||
+    building.blockStyle === 'bank' ||
+    building.blockStyle === 'sawmill' ||
+    building.blockStyle === 'workshop';
+
   return (
     <>
-      <div className="form-field">
-        <span className="field-label">Pianta edificio</span>
-        <div className="city-shape-grid" role="group" aria-label="Pianta edificio">
-          {BUILDING_SHAPE_INSPECTOR_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className="segmented-btn"
-              disabled={disabled}
-              aria-pressed={building.shape === opt.id}
-              onClick={() =>
-                commitBuildingPatch({ shape: opt.id }, `Cambia pianta in ${opt.label}`)
-              }
-              style={{ fontSize: '13px', lineHeight: '18px' }}
-            >
-              {opt.label}
-            </button>
-          ))}
+      {isPolygonBuilding ? (
+        <div className="form-field">
+          <span className="field-label">Pianta edificio</span>
+          <span style={{ fontSize: '13px', color: 'var(--ui-muted)' }}>
+            {building.blockStyle === 'haussmann'
+              ? 'Isolato parigino poligonale'
+              : building.blockStyle === 'field'
+                ? 'Campo coltivato poligonale'
+                : building.blockStyle === 'bank'
+                  ? 'Banca / Palazzo su misura'
+                  : building.blockStyle === 'sawmill'
+                    ? 'Piazzale segheria'
+                    : building.blockStyle === 'workshop'
+                      ? 'Cortile opificio'
+                      : building.blockStyle === 'burgage-lot'
+                        ? 'Lotto residenziale recintato'
+                        : 'Complesso poligonale'}
+          </span>
         </div>
-      </div>
+      ) : (
+        <div className="form-field">
+          <span className="field-label">Pianta edificio</span>
+          <div className="city-shape-grid" role="group" aria-label="Pianta edificio">
+            {BUILDING_SHAPE_INSPECTOR_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className="segmented-btn"
+                disabled={disabled}
+                aria-pressed={building.shape === opt.id}
+                onClick={() =>
+                  commitBuildingPatch({ shape: opt.id }, `Cambia pianta in ${opt.label}`)
+                }
+                style={{ fontSize: '13px', lineHeight: '18px' }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showWealthControls ? (
+        <div className="form-field">
+          <span className="field-label">Livello di ricchezza</span>
+          <div className="city-shape-grid" role="group" aria-label="Livello di ricchezza">
+            {([1, 2, 3, 4] as BuildingWealthTier[]).map((tier) => {
+              const info = getWealthTierPalette(doc.theme, tier);
+              return (
+                <button
+                  key={tier}
+                  type="button"
+                  className="segmented-btn"
+                  disabled={disabled}
+                  aria-pressed={(building.wealthTier ?? 2) === tier}
+                  onClick={() =>
+                    commitBuildingPatch(
+                      {
+                        wealthTier: tier,
+                        roofColor:
+                          building.blockStyle === 'burgage-lot'
+                            ? info.yardColor
+                            : info.roofColors[0]
+                      },
+                      `Cambia ricchezza in ${info.label}`
+                    )
+                  }
+                  style={{ fontSize: '13px', lineHeight: '18px' }}
+                >
+                  {info.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {showMaterialControls ? (
+        <div className="form-field">
+          <span className="field-label">Materiale</span>
+          <div
+            className="segmented-group"
+            style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+            role="group"
+            aria-label="Materiale edificio"
+          >
+            {(['wood', 'stone', 'marble'] as BuildingMaterial[]).map((mat) => {
+              const matInfo = getMaterialStyle(mat, doc.theme);
+              return (
+                <button
+                  key={mat}
+                  type="button"
+                  className="segmented-btn"
+                  disabled={disabled}
+                  aria-pressed={(building.material ?? 'stone') === mat}
+                  onClick={() =>
+                    commitBuildingPatch(
+                      {
+                        material: mat,
+                        roofColor: matInfo.roofColor,
+                        wallColor: matInfo.wallColor
+                      },
+                      `Cambia materiale in ${matInfo.label}`
+                    )
+                  }
+                  style={{ fontSize: '13px', lineHeight: '18px' }}
+                >
+                  {matInfo.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
 
       <div
         style={{
@@ -772,7 +908,11 @@ function BuildingInspectorFields({
         step={2}
         unit="u"
         disabled={disabled}
-        onCommit={(width) => commitBuildingPatch({ width }, 'Ridimensiona edificio')}
+        onCommit={(width) =>
+          isPolygonBuilding
+            ? scalePolygonBuildingDim('x', width)
+            : commitBuildingPatch({ width }, 'Ridimensiona edificio')
+        }
       />
 
       <CommittedNumberField
@@ -783,7 +923,11 @@ function BuildingInspectorFields({
         step={2}
         unit="u"
         disabled={disabled}
-        onCommit={(height) => commitBuildingPatch({ height }, 'Ridimensiona edificio')}
+        onCommit={(height) =>
+          isPolygonBuilding
+            ? scalePolygonBuildingDim('y', height)
+            : commitBuildingPatch({ height }, 'Ridimensiona edificio')
+        }
       />
 
       <CommittedNumberField

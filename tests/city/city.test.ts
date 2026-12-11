@@ -3,6 +3,7 @@ import {
   DEFAULT_LAYER_BUILDINGS_ID,
   DEFAULT_LAYER_VECTORS_ID,
   PathObject,
+  cloneMapObject,
   createEmptyDocument,
   validateDocumentManifest
 } from '../../src/model/document';
@@ -17,10 +18,17 @@ import {
   AddAndDeleteObjectsCommand,
   DeleteObjectsBatchCommand,
   SetCityThemeCommand,
+  areMapObjectsEqual,
   createBuildingObject,
   createPathObject,
   createPlazaObject
 } from '../../src/objects/objectCommands';
+import {
+  adaptPlotPolygonToSurroundings,
+  buildPolygonBlockObjects,
+  insetPolygon
+} from '../../src/city/polygonBlockBuilder';
+import { routeManorLordsRoad } from '../../src/city/smartRoadRouter';
 import {
   distPointToSegment,
   doOrientedRectsOverlap,
@@ -1046,5 +1054,304 @@ describe('Modalità Urbana / Città (kind: "city")', () => {
         expect(sampleLandMaskAtDoc(cityCheckDoc, b.x, b.y)).toBe(true);
       }
     }
+  });
+
+  it('insetPolygon e adaptPlotPolygonToSurroundings gestiscono trapezi, angoli acuti, strade, edifici e acqua', () => {
+    const trap = [200, 200, 420, 210, 460, 380, 170, 360];
+    const court = insetPolygon(trap, 28);
+    expect(court).not.toBeNull();
+    expect(court!.length).toBeGreaterThanOrEqual(8);
+
+    // Striscia troppo stretta per avere corte interna -> null sicuro
+    const thinStrip = [100, 100, 260, 100, 260, 134, 100, 134];
+    expect(insetPolygon(thinStrip, 26)).toBeNull();
+
+    // Adattamento perimetro attorno a strada esistente ed edificio
+    const doc = createEmptyDocument({ kind: 'city' });
+    doc.manifest.objects.push(
+      createPathObject({
+        kind: 'road',
+        points: [100, 240, 700, 240],
+        strokeWidthDoc: 12,
+        color: '#EAE0C8'
+      }),
+      createBuildingObject({
+        shape: 'rect',
+        x: 420,
+        y: 340,
+        width: 80,
+        height: 60,
+        roofColor: '#9E4638'
+      })
+    );
+
+    const rawPlot = [250, 232, 430, 232, 430, 400, 250, 400];
+    const adapted = adaptPlotPolygonToSurroundings(doc, rawPlot, {
+      respectWater: true,
+      respectRoads: true,
+      respectBuildings: true
+    });
+    expect(adapted).not.toBeNull();
+    expect(adapted!.length).toBeGreaterThanOrEqual(6);
+    const minY = Math.min(...adapted!.filter((_, i) => i % 2 === 1));
+    expect(minY).toBeGreaterThanOrEqual(247);
+  });
+
+  it('buildPolygonBlockObjects genera lotti Manor Lords (ricchezza 1-4), isolati Parigi, campi, opifici e piazze', () => {
+    const doc = createEmptyDocument({ kind: 'city' });
+    const blockPoly = [300, 300, 560, 310, 540, 520, 280, 500];
+
+    for (const tier of [1, 2, 3, 4] as const) {
+      const burgageObjs = buildPolygonBlockObjects(doc, blockPoly, {
+        blockType: 'burgage',
+        wealthTier: tier,
+        material: 'stone',
+        wingDepthDoc: 28,
+        preset: 'residential',
+        density: 0.75,
+        buildingScale: 1,
+        irregularity: 0.25,
+        renderStyle: 'auto',
+        seed: 100 + tier
+      });
+      expect(burgageObjs.length).toBeGreaterThanOrEqual(2);
+      const lotObj = burgageObjs.find(
+        (o) => o.type === 'building' && o.blockStyle === 'burgage-lot'
+      );
+      expect(lotObj).toBeDefined();
+      if (lotObj && lotObj.type === 'building') {
+        expect(lotObj.wealthTier).toBe(tier);
+      }
+    }
+
+    const haussmann = buildPolygonBlockObjects(doc, blockPoly, {
+      blockType: 'haussmann',
+      wealthTier: 4,
+      material: 'stone',
+      wingDepthDoc: 28,
+      preset: 'noble-manors',
+      density: 0.8,
+      buildingScale: 1,
+      irregularity: 0,
+      renderStyle: 'roof-25d',
+      seed: 55
+    });
+    expect(haussmann.length).toBeGreaterThanOrEqual(1);
+    expect(haussmann[0].type).toBe('building');
+    if (haussmann[0].type === 'building') {
+      expect(haussmann[0].shape).toBe('polygon');
+      expect(haussmann[0].blockStyle).toBe('haussmann');
+      expect(haussmann[0].courtyardPolygon?.length).toBeGreaterThanOrEqual(6);
+    }
+
+    for (const blockType of ['perimeter-row', 'field', 'sawmill', 'workshop', 'bank', 'plaza-area'] as const) {
+      const objs = buildPolygonBlockObjects(doc, blockPoly, {
+        blockType,
+        wealthTier: 2,
+        material: blockType === 'bank' ? 'marble' : 'wood',
+        wingDepthDoc: 26,
+        preset: 'market-quarter',
+        density: 0.75,
+        buildingScale: 1,
+        irregularity: 0.2,
+        renderStyle: 'auto',
+        seed: 77
+      });
+      expect(objs.length).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('routeManorLordsRoad aderisce agli isolati, devia attorno agli edifici e rileva ponti sui canali/fiumi', () => {
+    const doc = createEmptyDocument({ kind: 'city' });
+    const blockObjs = buildPolygonBlockObjects(
+      doc,
+      [300, 300, 500, 300, 500, 440, 300, 440],
+      {
+        blockType: 'haussmann',
+        wealthTier: 3,
+        material: 'stone',
+        wingDepthDoc: 26,
+        preset: 'residential',
+        density: 0.8,
+        buildingScale: 1,
+        irregularity: 0,
+        renderStyle: 'auto',
+        seed: 12
+      }
+    );
+    const canal = createPathObject({
+      kind: 'canal',
+      points: [650, 160, 650, 600],
+      strokeWidthDoc: 18,
+      color: '#5F939C'
+    });
+    doc.manifest.objects.push(...blockObjs, canal);
+
+    const hugged = routeManorLordsRoad(doc, [260, 278, 540, 278], {
+      strokeWidthDoc: 10,
+      kind: 'road',
+      hugEnabled: true
+    });
+    expect(hugged.huggedEdgeCount).toBeGreaterThan(0);
+
+    const deflected = routeManorLordsRoad(doc, [220, 370, 580, 370], {
+      strokeWidthDoc: 10,
+      kind: 'road',
+      hugEnabled: true
+    });
+    expect(deflected.points.length).toBeGreaterThan(4);
+    for (let i = 0; i < deflected.points.length / 2; i += 1) {
+      const px = deflected.points[i * 2];
+      const py = deflected.points[i * 2 + 1];
+      const insideBlock = px > 304 && px < 496 && py > 304 && py < 436;
+      expect(insideBlock).toBe(false);
+    }
+
+    const bridged = routeManorLordsRoad(doc, [560, 370, 740, 370], {
+      strokeWidthDoc: 12,
+      kind: 'avenue',
+      hugEnabled: true
+    });
+    expect(bridged.bridgeSpans.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('persistenza ZIP, validazione manifest e cloneMapObject preservano isolati poligonali, ricchezza e materiali', async () => {
+    const doc = createEmptyDocument({ kind: 'city' });
+    const objs = buildPolygonBlockObjects(
+      doc,
+      [250, 250, 480, 260, 470, 440, 240, 430],
+      {
+        blockType: 'haussmann',
+        wealthTier: 4,
+        material: 'stone',
+        wingDepthDoc: 28,
+        preset: 'noble-manors',
+        density: 0.8,
+        buildingScale: 1,
+        irregularity: 0,
+        renderStyle: 'auto',
+        seed: 91
+      }
+    );
+    const plazaObjs = buildPolygonBlockObjects(
+      doc,
+      [520, 260, 660, 260, 660, 400, 520, 400],
+      {
+        blockType: 'plaza-area',
+        wealthTier: 3,
+        material: 'marble',
+        wingDepthDoc: 26,
+        preset: 'residential',
+        density: 0.8,
+        buildingScale: 1,
+        irregularity: 0,
+        renderStyle: 'auto',
+        seed: 92
+      }
+    );
+    const church = createBuildingObject({
+      shape: 'cathedral',
+      x: 740,
+      y: 340,
+      width: 68,
+      height: 44,
+      roofColor: '#DED6C3',
+      material: 'marble'
+    });
+    doc.manifest.objects.push(...objs, ...plazaObjs, church);
+
+    const cloned = cloneMapObject(objs[0]);
+    expect(areMapObjectsEqual(objs[0], cloned)).toBe(true);
+    if (cloned.type === 'building' && cloned.polygon) {
+      cloned.polygon[0] += 10;
+      expect(areMapObjectsEqual(objs[0], cloned)).toBe(false);
+    }
+
+    expect(() => validateDocumentManifest(doc.manifest)).not.toThrow();
+    const archiveBytes = await exportProjectArchive(doc);
+    const imported = await importProjectArchive(archiveBytes);
+    expect(imported.document.manifest.objects).toHaveLength(3);
+    const impBlock = imported.document.manifest.objects[0];
+    expect(impBlock.type).toBe('building');
+    if (impBlock.type === 'building') {
+      expect(impBlock.shape).toBe('polygon');
+      expect(impBlock.blockStyle).toBe('haussmann');
+      expect(impBlock.wealthTier).toBe(4);
+      expect(impBlock.courtyardPolygon?.length).toBeGreaterThanOrEqual(6);
+    }
+    const impChurch = imported.document.manifest.objects[2];
+    if (impChurch.type === 'building') {
+      expect(impChurch.material).toBe('marble');
+    }
+  });
+
+  it('popola l’interno dei grandi isolati Case (Lotti) e aggiunge padiglioni nei grandi isolati Parigi', () => {
+    const doc = createEmptyDocument({ kind: 'city' });
+
+    // Grande lotto burgage 460x380 -> deve generare edifici anche al centro (non solo lungo i bordi)
+    const largeBurgage = buildPolygonBlockObjects(
+      doc,
+      [200, 200, 660, 200, 660, 580, 200, 580],
+      {
+        blockType: 'burgage',
+        wealthTier: 2,
+        material: 'stone',
+        wingDepthDoc: 36,
+        preset: 'residential',
+        density: 0.75,
+        buildingScale: 1,
+        irregularity: 0.25,
+        renderStyle: 'auto',
+        seed: 512
+      }
+    );
+    const innerHouses = largeBurgage.filter(
+      (o) =>
+        o.type === 'building' &&
+        o.blockStyle !== 'burgage-lot' &&
+        o.x > 290 &&
+        o.x < 570 &&
+        o.y > 290 &&
+        o.y < 490
+    );
+    expect(innerHouses.length).toBeGreaterThanOrEqual(4);
+
+    // Grande isolato Parigi 520x420 -> genera blocco principale + padiglioni/sotto-isolato interno
+    const largeHaussmann = buildPolygonBlockObjects(
+      doc,
+      [200, 200, 720, 200, 720, 620, 200, 620],
+      {
+        blockType: 'haussmann',
+        wealthTier: 4,
+        material: 'stone',
+        wingDepthDoc: 38,
+        preset: 'noble-manors',
+        density: 0.8,
+        buildingScale: 1,
+        irregularity: 0.1,
+        renderStyle: 'auto',
+        seed: 777
+      }
+    );
+    expect(largeHaussmann.length).toBeGreaterThanOrEqual(2);
+
+    // Isolato Parigi medio 220x170 -> resta singolo blocco pulito
+    const mediumHaussmann = buildPolygonBlockObjects(
+      doc,
+      [200, 200, 420, 200, 420, 370, 200, 370],
+      {
+        blockType: 'haussmann',
+        wealthTier: 4,
+        material: 'stone',
+        wingDepthDoc: 36,
+        preset: 'noble-manors',
+        density: 0.8,
+        buildingScale: 1,
+        irregularity: 0.1,
+        renderStyle: 'auto',
+        seed: 778
+      }
+    );
+    expect(mediumHaussmann).toHaveLength(1);
   });
 });

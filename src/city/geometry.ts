@@ -1,6 +1,8 @@
 import { clampNumber, docToMaskX, docToMaskY } from '../model/coordinates';
 import {
+  BuildingMaterial,
   BuildingObject,
+  BuildingWealthTier,
   MapDocument,
   PathKind,
   PathObject,
@@ -86,6 +88,100 @@ export function pickDeterministicRoofColor(theme: MapTheme, seed = 0): string {
   if (palette.length === 0) return theme.colors.settlement;
   const idx = Math.abs(Math.floor(seed)) % palette.length;
   return palette[idx];
+}
+
+export interface WealthTierPalette {
+  roofColors: string[];
+  trimColor: string;
+  yardColor: string;
+  shadowMult: number;
+  label: string;
+}
+
+export function getWealthTierPalette(
+  theme: MapTheme,
+  tier: BuildingWealthTier
+): WealthTierPalette {
+  const isInk = getCityThemePalette(theme).renderStyle === 'ink-plan';
+  if (tier === 1) {
+    return {
+      roofColors: isInk
+        ? ['#7A6E5D', '#6E6454', '#857766']
+        : ['#9C8664', '#8B7658', '#A68E6B'],
+      trimColor: '#7A674C',
+      yardColor: '#BFA982',
+      shadowMult: 0.72,
+      label: 'I · Umile'
+    };
+  }
+  if (tier === 2) {
+    const base = getCityThemePalette(theme).roofPalette;
+    return {
+      roofColors: isInk
+        ? ['#6B594B', '#5F5347', '#756153']
+        : [base[0] ?? '#A85842', base[1] ?? '#974D3A', '#B2654C'],
+      trimColor: '#8B7963',
+      yardColor: '#C5B692',
+      shadowMult: 0.94,
+      label: 'II · Popolare'
+    };
+  }
+  if (tier === 3) {
+    return {
+      roofColors: isInk
+        ? ['#514C48', '#4A4E54', '#5E5349']
+        : ['#7D483C', '#685950', '#626A73'],
+      trimColor: '#C9BEA7',
+      yardColor: '#C9C0A6',
+      shadowMult: 1.12,
+      label: 'III · Borghese'
+    };
+  }
+  return {
+    roofColors: isInk
+      ? ['#3A4047', '#453F3B', '#3E4852']
+      : ['#4E5C6B', '#5B6B73', '#8E473B'],
+    trimColor: '#E5DCC6',
+    yardColor: '#D6CEB6',
+    shadowMult: 1.35,
+    label: 'IV · Nobiliare'
+  };
+}
+
+export interface MaterialStyleInfo {
+  roofColor: string;
+  wallColor: string;
+  trimColor: string;
+  label: string;
+}
+
+export function getMaterialStyle(
+  material: BuildingMaterial,
+  theme: MapTheme
+): MaterialStyleInfo {
+  const palette = getCityThemePalette(theme);
+  if (material === 'wood') {
+    return {
+      roofColor: palette.renderStyle === 'ink-plan' ? '#705842' : '#8D5B3C',
+      wallColor: '#A98258',
+      trimColor: '#69472B',
+      label: 'Legno'
+    };
+  }
+  if (material === 'marble') {
+    return {
+      roofColor: palette.renderStyle === 'ink-plan' ? '#C7BFA9' : '#DED6C3',
+      wallColor: '#EFE9DA',
+      trimColor: '#C9A45C',
+      label: 'Marmo'
+    };
+  }
+  return {
+    roofColor: palette.renderStyle === 'ink-plan' ? '#52575D' : '#636A73',
+    wallColor: palette.wallStone,
+    trimColor: '#9E9689',
+    label: 'Pietra'
+  };
 }
 
 export function normalizeAngleDegSigned(deg: number): number {
@@ -360,6 +456,187 @@ export function doOrientedRectsOverlap(
   return true;
 }
 
+export function isPointInPolygon(
+  px: number,
+  py: number,
+  pts: readonly number[]
+): boolean {
+  const count = Math.floor(pts.length / 2);
+  if (count < 3) return false;
+  let inside = false;
+  for (let i = 0, j = count - 1; i < count; j = i, i += 1) {
+    const xi = pts[i * 2];
+    const yi = pts[i * 2 + 1];
+    const xj = pts[j * 2];
+    const yj = pts[j * 2 + 1];
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function getOrientedBoxPolygon(box: OrientedBox): number[] {
+  const rad = (box.rotationDeg * Math.PI) / 180;
+  const ux = Math.cos(rad);
+  const uy = Math.sin(rad);
+  const vx = -uy;
+  const vy = ux;
+  const hw = box.width * 0.5;
+  const hh = box.height * 0.5;
+  return [
+    box.x - ux * hw - vx * hh,
+    box.y - uy * hw - vy * hh,
+    box.x + ux * hw - vx * hh,
+    box.y + uy * hw - vy * hh,
+    box.x + ux * hw + vx * hh,
+    box.y + uy * hw + vy * hh,
+    box.x - ux * hw + vx * hh,
+    box.y - uy * hw + vy * hh
+  ];
+}
+
+export function getBuildingWorldPolygon(building: BuildingObject): number[] {
+  if (building.shape === 'polygon' && building.polygon && building.polygon.length >= 6) {
+    const count = Math.floor(building.polygon.length / 2);
+    const rad = (building.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const out = new Array<number>(count * 2);
+    for (let i = 0; i < count; i += 1) {
+      const lx = building.polygon[i * 2];
+      const ly = building.polygon[i * 2 + 1];
+      out[i * 2] = building.x + lx * cos - ly * sin;
+      out[i * 2 + 1] = building.y + lx * sin + ly * cos;
+    }
+    return out;
+  }
+  if (building.shape === 'tower') {
+    const r = Math.min(building.width, building.height) * 0.5;
+    const out: number[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const a = (Math.PI * 2 * i) / 8;
+      out.push(building.x + Math.cos(a) * r, building.y + Math.sin(a) * r);
+    }
+    return out;
+  }
+  return getOrientedBoxPolygon(building);
+}
+
+export function getPlazaWorldPolygon(plaza: PlazaObject): number[] {
+  if (plaza.shape === 'polygon' && plaza.polygon && plaza.polygon.length >= 6) {
+    const count = Math.floor(plaza.polygon.length / 2);
+    const rad = (plaza.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const out = new Array<number>(count * 2);
+    for (let i = 0; i < count; i += 1) {
+      const lx = plaza.polygon[i * 2];
+      const ly = plaza.polygon[i * 2 + 1];
+      out[i * 2] = plaza.x + lx * cos - ly * sin;
+      out[i * 2 + 1] = plaza.y + lx * sin + ly * cos;
+    }
+    return out;
+  }
+  if (plaza.shape === 'circle' || plaza.shape === 'octagon') {
+    const sides = plaza.shape === 'octagon' ? 8 : 12;
+    const hw = plaza.width * 0.5;
+    const hh = plaza.height * 0.5;
+    const rad = (plaza.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const out: number[] = [];
+    for (let i = 0; i < sides; i += 1) {
+      const a = (Math.PI * 2 * i) / sides;
+      const lx = Math.cos(a) * hw;
+      const ly = Math.sin(a) * hh;
+      out.push(plaza.x + lx * cos - ly * sin, plaza.y + lx * sin + ly * cos);
+    }
+    return out;
+  }
+  return getOrientedBoxPolygon(plaza);
+}
+
+function getPolygonBounds(pts: readonly number[]): {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+} {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const count = Math.floor(pts.length / 2);
+  for (let i = 0; i < count; i += 1) {
+    const x = pts[i * 2];
+    const y = pts[i * 2 + 1];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+export function doPolygonsOverlap(
+  polyA: readonly number[],
+  polyB: readonly number[],
+  paddingDoc = 0
+): boolean {
+  const countA = Math.floor(polyA.length / 2);
+  const countB = Math.floor(polyB.length / 2);
+  if (countA < 3 || countB < 3) return false;
+
+  const bA = getPolygonBounds(polyA);
+  const bB = getPolygonBounds(polyB);
+  if (
+    bA.maxX + paddingDoc < bB.minX ||
+    bB.maxX + paddingDoc < bA.minX ||
+    bA.maxY + paddingDoc < bB.minY ||
+    bB.maxY + paddingDoc < bA.minY
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < countA; i += 1) {
+    const ax = polyA[i * 2];
+    const ay = polyA[i * 2 + 1];
+    if (isPointInPolygon(ax, ay, polyB)) return true;
+    const aNext = (i + 1) % countA;
+    const bx = polyA[aNext * 2];
+    const by = polyA[aNext * 2 + 1];
+
+    for (let j = 0; j < countB; j += 1) {
+      const cx = polyB[j * 2];
+      const cy = polyB[j * 2 + 1];
+      const bNext = (j + 1) % countB;
+      const dx = polyB[bNext * 2];
+      const dy = polyB[bNext * 2 + 1];
+      if (segmentIntersection(ax, ay, bx, by, cx, cy, dx, dy)) {
+        return true;
+      }
+      if (paddingDoc > 0) {
+        if (distPointToSegment(ax, ay, cx, cy, dx, dy).dist <= paddingDoc) {
+          return true;
+        }
+        if (distPointToSegment(cx, cy, ax, ay, bx, by).dist <= paddingDoc) {
+          return true;
+        }
+      }
+    }
+  }
+
+  for (let j = 0; j < countB; j += 1) {
+    if (isPointInPolygon(polyB[j * 2], polyB[j * 2 + 1], polyA)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function isPointInsidePlaza(
   px: number,
   py: number,
@@ -492,13 +769,33 @@ export function isBoxBlockedByExistingFeatures(
     }
   }
 
+  const candidatePoly =
+    extraBoxes.length > 0 ||
+    doc.manifest.objects.some((o) => o.type === 'building' && o.shape === 'polygon')
+      ? getOrientedBoxPolygon(candidate)
+      : null;
+
   for (const obj of doc.manifest.objects) {
     if (obj.type === 'building') {
-      if (doOrientedRectsOverlap(candidate, obj, paddingDoc)) {
+      if (obj.shape === 'polygon' && obj.polygon && candidatePoly) {
+        if (doPolygonsOverlap(candidatePoly, getBuildingWorldPolygon(obj), paddingDoc)) {
+          return true;
+        }
+      } else if (doOrientedRectsOverlap(candidate, obj, paddingDoc)) {
         return true;
       }
     } else if (obj.type === 'plaza') {
-      if (doOrientedRectsOverlap(candidate, obj, candidateRadiusDoc * 0.35 + 4)) {
+      if (obj.shape === 'polygon' && obj.polygon && candidatePoly) {
+        if (
+          doPolygonsOverlap(
+            candidatePoly,
+            getPlazaWorldPolygon(obj),
+            candidateRadiusDoc * 0.35 + 4
+          )
+        ) {
+          return true;
+        }
+      } else if (doOrientedRectsOverlap(candidate, obj, candidateRadiusDoc * 0.35 + 4)) {
         return true;
       }
     } else if (obj.type === 'path' && URBAN_BLOCKING_PATH_KINDS.has(obj.kind)) {
@@ -518,10 +815,21 @@ export function findOverlappingBuildingIdsForPlaza(
   marginDoc = 3
 ): string[] {
   const ids: string[] = [];
+  const plazaPoly = plaza.shape === 'polygon' ? getPlazaWorldPolygon(plaza) : null;
   for (const obj of doc.manifest.objects) {
     if (obj.type !== 'building') continue;
     const building = obj as BuildingObject;
-    if (doOrientedRectsOverlap(plaza, building, marginDoc)) {
+    if (plazaPoly || building.shape === 'polygon') {
+      if (
+        doPolygonsOverlap(
+          plazaPoly ?? getPlazaWorldPolygon(plaza),
+          getBuildingWorldPolygon(building),
+          marginDoc
+        )
+      ) {
+        ids.push(building.id);
+      }
+    } else if (doOrientedRectsOverlap(plaza, building, marginDoc)) {
       ids.push(building.id);
     }
   }
@@ -623,10 +931,10 @@ function findSnapPointOnFilteredNetwork(
   return { x: bestX, y: bestY, snapped };
 }
 
-const URBAN_SNAP_KINDS = new Set<PathKind>(['avenue', 'road', 'alley', 'canal', 'wall']);
+const URBAN_SNAP_KINDS = new Set<PathKind>(['avenue', 'road', 'alley', 'canal', 'river', 'wall']);
 const ROAD_SNAP_KINDS = new Set<PathKind>(['avenue', 'road', 'alley']);
-const RIVER_SNAP_KINDS = new Set<PathKind>(['river']);
-const CANAL_SNAP_KINDS = new Set<PathKind>(['canal']);
+const RIVER_SNAP_KINDS = new Set<PathKind>(['river', 'canal']);
+const CANAL_SNAP_KINDS = new Set<PathKind>(['canal', 'river']);
 
 /**
  * Snaps a point to the nearest endpoint or segment of existing streets/canals/plaza

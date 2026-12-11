@@ -239,8 +239,18 @@ export type PathKind =
   | 'canal'
   | 'wall';
 
-export type BuildingShape = 'rect' | 'l-shape' | 'courtyard' | 'tower' | 'cathedral' | 'market';
+export type BuildingShape = 'rect' | 'l-shape' | 'courtyard' | 'tower' | 'cathedral' | 'market' | 'polygon';
 export type BuildingRenderStyle = 'roof-25d' | 'ink-plan';
+export type BuildingWealthTier = 1 | 2 | 3 | 4;
+export type BuildingMaterial = 'wood' | 'stone' | 'marble';
+export type BuildingBlockStyle =
+  | 'haussmann'
+  | 'monument'
+  | 'burgage-lot'
+  | 'sawmill'
+  | 'workshop'
+  | 'bank'
+  | 'field';
 
 export interface BuildingObject {
   id: string;
@@ -258,9 +268,14 @@ export interface BuildingObject {
   renderStyle?: BuildingRenderStyle;
   districtTag?: string;
   seed?: number;
+  polygon?: number[];
+  courtyardPolygon?: number[];
+  blockStyle?: BuildingBlockStyle;
+  wealthTier?: BuildingWealthTier;
+  material?: BuildingMaterial;
 }
 
-export type PlazaShape = 'rect' | 'circle' | 'octagon';
+export type PlazaShape = 'rect' | 'circle' | 'octagon' | 'polygon';
 export type PlazaCenterpiece = 'none' | 'fountain' | 'obelisk' | 'market-stalls' | 'tree';
 
 export interface PlazaObject {
@@ -276,6 +291,7 @@ export interface PlazaObject {
   fillColor: string;
   borderColor: string;
   centerpiece: PlazaCenterpiece;
+  polygon?: number[];
 }
 
 export interface TerrainManifest {
@@ -738,7 +754,8 @@ export function validateDocumentManifest(raw: unknown): DocumentManifest {
         obj.shape !== 'courtyard' &&
         obj.shape !== 'tower' &&
         obj.shape !== 'cathedral' &&
-        obj.shape !== 'market'
+        obj.shape !== 'market' &&
+        obj.shape !== 'polygon'
       ) {
         throw new Error(`Forma edificio non valida per ${obj.id}: ${String((obj as { shape?: unknown }).shape)}.`);
       }
@@ -754,8 +771,71 @@ export function validateDocumentManifest(raw: unknown): DocumentManifest {
       ) {
         throw new Error(`Stile edificio non valido per ${obj.id}.`);
       }
+      if (obj.shape === 'polygon') {
+        if (!Array.isArray(obj.polygon) || obj.polygon.length < 6 || obj.polygon.length % 2 !== 0) {
+          throw new Error(`Poligono edificio non valido per ${obj.id}.`);
+        }
+      }
+      if (obj.polygon !== undefined) {
+        if (!Array.isArray(obj.polygon) || obj.polygon.length < 6 || obj.polygon.length % 2 !== 0) {
+          throw new Error(`Poligono edificio non valido per ${obj.id}.`);
+        }
+        for (const coord of obj.polygon) {
+          if (typeof coord !== 'number' || !Number.isFinite(coord)) {
+            throw new Error(`Coordinata poligono non finita per ${obj.id}.`);
+          }
+        }
+      }
+      if (obj.courtyardPolygon !== undefined) {
+        if (
+          !Array.isArray(obj.courtyardPolygon) ||
+          obj.courtyardPolygon.length < 6 ||
+          obj.courtyardPolygon.length % 2 !== 0
+        ) {
+          throw new Error(`Corte interna non valida per ${obj.id}.`);
+        }
+        for (const coord of obj.courtyardPolygon) {
+          if (typeof coord !== 'number' || !Number.isFinite(coord)) {
+            throw new Error(`Coordinata corte interna non finita per ${obj.id}.`);
+          }
+        }
+      }
+      if (
+        obj.blockStyle !== undefined &&
+        obj.blockStyle !== 'haussmann' &&
+        obj.blockStyle !== 'monument' &&
+        obj.blockStyle !== 'burgage-lot' &&
+        obj.blockStyle !== 'sawmill' &&
+        obj.blockStyle !== 'workshop' &&
+        obj.blockStyle !== 'bank' &&
+        obj.blockStyle !== 'field'
+      ) {
+        throw new Error(`Stile isolato non valido per ${obj.id}: ${String(obj.blockStyle)}.`);
+      }
+      if (
+        obj.wealthTier !== undefined &&
+        obj.wealthTier !== 1 &&
+        obj.wealthTier !== 2 &&
+        obj.wealthTier !== 3 &&
+        obj.wealthTier !== 4
+      ) {
+        throw new Error(`Livello di ricchezza non valido per ${obj.id}: ${String(obj.wealthTier)}.`);
+      }
+      if (
+        obj.material !== undefined &&
+        obj.material !== 'wood' &&
+        obj.material !== 'stone' &&
+        obj.material !== 'marble'
+      ) {
+        throw new Error(`Materiale edificio non valido per ${obj.id}: ${String(obj.material)}.`);
+      }
     } else if (obj.type === 'plaza') {
-      if (obj.shape !== 'rect' && obj.shape !== 'circle' && obj.shape !== 'octagon') {
+      if (
+        obj.shape !== 'rect' &&
+        obj.shape !== 'circle' &&
+        obj.shape !== 'octagon' &&
+        obj.shape !== 'polygon'
+      ) {
         throw new Error(`Forma piazza non valida per ${obj.id}: ${String((obj as { shape?: unknown }).shape)}.`);
       }
       assertFinitePositive(obj.width, `plaza(${obj.id}).width`);
@@ -775,6 +855,21 @@ export function validateDocumentManifest(raw: unknown): DocumentManifest {
       ) {
         throw new Error(`Elemento centrale piazza non valido per ${obj.id}.`);
       }
+      if (obj.shape === 'polygon') {
+        if (!Array.isArray(obj.polygon) || obj.polygon.length < 6 || obj.polygon.length % 2 !== 0) {
+          throw new Error(`Poligono piazza non valido per ${obj.id}.`);
+        }
+      }
+      if (obj.polygon !== undefined) {
+        if (!Array.isArray(obj.polygon) || obj.polygon.length < 6 || obj.polygon.length % 2 !== 0) {
+          throw new Error(`Poligono piazza non valido per ${obj.id}.`);
+        }
+        for (const coord of obj.polygon) {
+          if (typeof coord !== 'number' || !Number.isFinite(coord)) {
+            throw new Error(`Coordinata poligono piazza non finita per ${obj.id}.`);
+          }
+        }
+      }
     } else {
       throw new Error(`Tipo di oggetto non supportato: ${String((obj as { type?: unknown }).type)}.`);
     }
@@ -789,6 +884,19 @@ export function cloneMapObject<T extends MapObject>(obj: T): T {
       ...obj,
       points: [...obj.points],
       ...(obj.wallGates ? { wallGates: obj.wallGates.map((g) => ({ ...g })) } : {})
+    };
+  }
+  if (obj.type === 'building') {
+    return {
+      ...obj,
+      ...(obj.polygon ? { polygon: [...obj.polygon] } : {}),
+      ...(obj.courtyardPolygon ? { courtyardPolygon: [...obj.courtyardPolygon] } : {})
+    };
+  }
+  if (obj.type === 'plaza') {
+    return {
+      ...obj,
+      ...(obj.polygon ? { polygon: [...obj.polygon] } : {})
     };
   }
   return { ...obj };

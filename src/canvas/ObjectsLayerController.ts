@@ -6,8 +6,16 @@ import {
   findOverlappingBuildingIdsForPlaza,
   findSnapPointForPathKind,
   getCityThemePalette,
+  isPointInPolygon,
   sampleLandMaskAtDoc
 } from '../city/geometry';
+import {
+  adaptPlotPolygonToSurroundings,
+  buildPolygonBlockObjects,
+  insetPolygon,
+  snapBlockVertexToSurroundings
+} from '../city/polygonBlockBuilder';
+import { routeManorLordsRoad } from '../city/smartRoadRouter';
 import {
   findBuildingsInBrushStroke,
   generateDistrictBuildingsAlongStroke
@@ -55,7 +63,11 @@ import {
   normalizeRotationDeg,
   simplifyPolyline
 } from '../objects/objectCommands';
-import { drawBuildingToContext, drawPlazaToContext } from '../render/cityRenderer';
+import {
+  drawBuildingToContext,
+  drawPlazaToContext,
+  drawUrbanBridgesForPath
+} from '../render/cityRenderer';
 import {
   NetworkGroup,
   NetworkPass,
@@ -132,6 +144,26 @@ interface ActiveStreetGridDraft {
   endDoc: Point2D;
   streetLayerId: string;
   buildingLayerId: string;
+  pointerId: number | null;
+}
+
+interface ActiveBlockPolyDraft {
+  points: number[];
+  cursor: Point2D | null;
+  layerId: string;
+  vectorLayerId: string;
+  shiftKey: boolean;
+  snapClosed: boolean;
+  pointerId: number | null;
+}
+
+interface ActiveStreetPolyDraft {
+  points: number[];
+  cursor: Point2D | null;
+  layerId: string;
+  dragStartDoc: Point2D | null;
+  dragging: boolean;
+  shiftKey: boolean;
   pointerId: number | null;
 }
 
@@ -267,12 +299,22 @@ function isPointInsideObject(
   }
 
   if (obj.type === 'building') {
+    if (obj.shape === 'polygon' && obj.polygon && obj.polygon.length >= 6) {
+      if (!isPointInPolygon(lx, ly, obj.polygon)) return false;
+      if (obj.courtyardPolygon && obj.courtyardPolygon.length >= 6) {
+        return !isPointInPolygon(lx, ly, obj.courtyardPolygon);
+      }
+      return true;
+    }
     const hw = obj.width * 0.5 + 3;
     const hh = obj.height * 0.5 + 3;
     return Math.abs(lx) <= hw && Math.abs(ly) <= hh;
   }
 
   if (obj.type === 'plaza') {
+    if (obj.shape === 'polygon' && obj.polygon && obj.polygon.length >= 6) {
+      return isPointInPolygon(lx, ly, obj.polygon);
+    }
     const hw = obj.width * 0.5 + 3;
     const hh = obj.height * 0.5 + 3;
     if (obj.shape === 'circle') {
@@ -374,6 +416,8 @@ export class ObjectsLayerController {
   private readonly cityGhostShape: Konva.Shape;
   private readonly streetGridPreviewShape: Konva.Shape;
   private readonly wallPolyPreviewShape: Konva.Shape;
+  private readonly blockPolyPreviewShape: Konva.Shape;
+  private readonly streetPolyPreviewShape: Konva.Shape;
 
   private unsubscribeStore: (() => void) | null = null;
   private detachStageLeave: (() => void) | null = null;
@@ -407,6 +451,8 @@ export class ObjectsLayerController {
   private wallPolyDraft: ActiveWallPolyDraft | null = null;
   private districtDraft: ActiveDistrictDraft | null = null;
   private streetGridDraft: ActiveStreetGridDraft | null = null;
+  private blockPolyDraft: ActiveBlockPolyDraft | null = null;
+  private streetPolyDraft: ActiveStreetPolyDraft | null = null;
 
   private cursorInside = false;
   private cursorDocPoint: Point2D = { x: 0, y: 0 };
@@ -521,9 +567,9 @@ export class ObjectsLayerController {
           strokeWidthDoc = snap.streetStrokeWidthDoc;
           const defaults = getPathKindDefaults(kind, theme);
           color = defaults.color;
-          smooth = kind === 'canal';
+          smooth = kind === 'canal' || kind === 'river';
           dashed = false;
-          tapered = false;
+          tapered = kind === 'river';
         } else if (draft.tool === 'cityWall') {
           kind = 'wall';
           strokeWidthDoc = snap.wallStrokeWidthDoc;
@@ -856,6 +902,191 @@ export class ObjectsLayerController {
       }
     });
 
+    this.blockPolyPreviewShape = new KonvaCtor.Shape({
+      visible: false,
+      listening: false,
+      perfectDrawEnabled: false,
+      sceneFunc: (ctx) => {
+        const draft = this.blockPolyDraft;
+        if (!draft || draft.points.length < 2) return;
+        const rawCtx = (ctx as unknown as { _context?: CanvasRenderingContext2D })._context;
+        if (!rawCtx) return;
+        const snap = this.store.getSnapshot();
+        const previewPts = [...draft.points];
+        if (draft.cursor && !draft.snapClosed) {
+          const lastX = previewPts[previewPts.length - 2];
+          const lastY = previewPts[previewPts.length - 1];
+          if (Math.hypot(draft.cursor.x - lastX, draft.cursor.y - lastY) >= 2) {
+            previewPts.push(draft.cursor.x, draft.cursor.y);
+          }
+        }
+
+        const vertCount = Math.floor(previewPts.length / 2);
+        rawCtx.save();
+        if (vertCount >= 3) {
+          const adapted = snap.districtAdaptPerimeter
+            ? adaptPlotPolygonToSurroundings(snap.doc, previewPts, {
+                respectWater: true,
+                respectRoads: true,
+                respectBuildings: true
+              })
+            : previewPts;
+          const drawPoly = adapted && adapted.length >= 6 ? adapted : previewPts;
+          const pCount = Math.floor(drawPoly.length / 2);
+
+          rawCtx.beginPath();
+          rawCtx.moveTo(drawPoly[0], drawPoly[1]);
+          for (let i = 1; i < pCount; i += 1) {
+            rawCtx.lineTo(drawPoly[i * 2], drawPoly[i * 2 + 1]);
+          }
+          rawCtx.closePath();
+          rawCtx.fillStyle =
+            snap.districtBlockType === 'field'
+              ? 'rgba(197, 170, 107, 0.24)'
+              : snap.districtBlockType === 'plaza-area'
+                ? 'rgba(156, 222, 239, 0.22)'
+                : 'rgba(224, 187, 121, 0.22)';
+          rawCtx.fill();
+          rawCtx.strokeStyle = '#E0BB79';
+          rawCtx.lineWidth = 2;
+          rawCtx.setLineDash([7, 4]);
+          rawCtx.stroke();
+
+          if (
+            snap.districtBlockType === 'haussmann' ||
+            snap.districtBlockType === 'perimeter-row'
+          ) {
+            const court = insetPolygon(drawPoly, snap.districtWingDepthDoc);
+            if (court && court.length >= 6) {
+              const cCount = Math.floor(court.length / 2);
+              rawCtx.beginPath();
+              rawCtx.moveTo(court[0], court[1]);
+              for (let i = 1; i < cCount; i += 1) {
+                rawCtx.lineTo(court[i * 2], court[i * 2 + 1]);
+              }
+              rawCtx.closePath();
+              rawCtx.strokeStyle = 'rgba(243, 238, 223, 0.72)';
+              rawCtx.lineWidth = 1.4;
+              rawCtx.setLineDash([4, 4]);
+              rawCtx.stroke();
+            }
+          }
+        } else if (vertCount === 2) {
+          rawCtx.beginPath();
+          rawCtx.moveTo(previewPts[0], previewPts[1]);
+          rawCtx.lineTo(previewPts[2], previewPts[3]);
+          rawCtx.strokeStyle = '#E0BB79';
+          rawCtx.lineWidth = 2;
+          rawCtx.setLineDash([6, 4]);
+          rawCtx.stroke();
+        }
+
+        const fixedCount = Math.floor(draft.points.length / 2);
+        rawCtx.setLineDash([]);
+        for (let i = 0; i < fixedCount; i += 1) {
+          const vx = draft.points[i * 2];
+          const vy = draft.points[i * 2 + 1];
+          const isCloseTarget = i === 0 && draft.snapClosed;
+          rawCtx.beginPath();
+          rawCtx.arc(vx, vy, isCloseTarget ? 9 : 4.5, 0, Math.PI * 2);
+          rawCtx.fillStyle = isCloseTarget ? 'rgba(168, 216, 188, 0.42)' : '#E0BB79';
+          rawCtx.fill();
+          rawCtx.strokeStyle = isCloseTarget ? '#A8D8BC' : '#17232D';
+          rawCtx.lineWidth = isCloseTarget ? 2.2 : 1.5;
+          rawCtx.stroke();
+        }
+        rawCtx.restore();
+      }
+    });
+
+    this.streetPolyPreviewShape = new KonvaCtor.Shape({
+      visible: false,
+      listening: false,
+      perfectDrawEnabled: false,
+      sceneFunc: (ctx) => {
+        const draft = this.streetPolyDraft;
+        if (!draft || draft.points.length < 2) return;
+        const rawCtx = (ctx as unknown as { _context?: CanvasRenderingContext2D })._context;
+        if (!rawCtx) return;
+        const snap = this.store.getSnapshot();
+        const theme = snap.doc.theme;
+        const kind = snap.streetPathKind;
+        const defaults = getPathKindDefaults(kind, theme);
+
+        const rawPts = [...draft.points];
+        if (draft.cursor) {
+          const lastX = rawPts[rawPts.length - 2];
+          const lastY = rawPts[rawPts.length - 1];
+          if (Math.hypot(draft.cursor.x - lastX, draft.cursor.y - lastY) >= 2) {
+            rawPts.push(draft.cursor.x, draft.cursor.y);
+          }
+        }
+
+        if (rawPts.length >= 4) {
+          const routed = routeManorLordsRoad(snap.doc, rawPts, {
+            strokeWidthDoc: snap.streetStrokeWidthDoc,
+            kind,
+            hugEnabled: snap.streetHugEnabled,
+            isFreehand: false
+          });
+          const pts = routed.points.length >= 4 ? routed.points : rawPts;
+          const previewObj: PathObject = {
+            id: '__street-poly-preview__',
+            type: 'path',
+            kind,
+            x: 0,
+            y: 0,
+            rotationDeg: 0,
+            points: pts,
+            strokeWidthDoc: snap.streetStrokeWidthDoc,
+            color: defaults.color,
+            opacity: 0.9,
+            dashed: false,
+            tapered: kind === 'river',
+            smooth: kind === 'canal' || kind === 'river'
+          };
+          drawPathToContext(rawCtx, previewObj, 1, 1, theme, {
+            pass: 'full',
+            doc: snap.doc
+          });
+          if (kind === 'avenue' || kind === 'road' || kind === 'alley') {
+            drawUrbanBridgesForPath(rawCtx, previewObj, pts, theme, 1, 1, {
+              doc: snap.doc,
+              worldOrigin: { x: 0, y: 0, rotationDeg: 0 }
+            });
+          }
+
+          if (routed.huggedEdgeCount > 0) {
+            rawCtx.save();
+            const pCount = Math.floor(pts.length / 2);
+            rawCtx.beginPath();
+            rawCtx.moveTo(pts[0], pts[1]);
+            for (let i = 1; i < pCount; i += 1) {
+              rawCtx.lineTo(pts[i * 2], pts[i * 2 + 1]);
+            }
+            rawCtx.strokeStyle = 'rgba(224, 187, 121, 0.55)';
+            rawCtx.lineWidth = snap.streetStrokeWidthDoc + 3;
+            rawCtx.setLineDash([6, 4]);
+            rawCtx.stroke();
+            rawCtx.restore();
+          }
+        }
+
+        rawCtx.save();
+        const vertCount = Math.floor(draft.points.length / 2);
+        for (let i = 0; i < vertCount; i += 1) {
+          rawCtx.beginPath();
+          rawCtx.arc(draft.points[i * 2], draft.points[i * 2 + 1], 4.5, 0, Math.PI * 2);
+          rawCtx.fillStyle = '#9CDEEF';
+          rawCtx.fill();
+          rawCtx.strokeStyle = '#17232D';
+          rawCtx.lineWidth = 1.5;
+          rawCtx.stroke();
+        }
+        rawCtx.restore();
+      }
+    });
+
     this.layers.overlayLayer.add(
       this.ghostGroup,
       this.ghostLabelPill,
@@ -863,6 +1094,8 @@ export class ObjectsLayerController {
       this.streetSnapRing,
       this.pathPreviewShape,
       this.wallPolyPreviewShape,
+      this.blockPolyPreviewShape,
+      this.streetPolyPreviewShape,
       this.districtStrokePreview,
       this.districtBrushCircle,
       this.cityGhostShape,
@@ -1025,6 +1258,18 @@ export class ObjectsLayerController {
     if (this.districtDraft && effectiveTool !== 'district') {
       this.cancelDistrictDraft();
     }
+    if (
+      this.blockPolyDraft &&
+      (effectiveTool !== 'district' || snapshot.districtMode !== 'block')
+    ) {
+      this.cancelBlockPolyDraft();
+    }
+    if (
+      this.streetPolyDraft &&
+      (effectiveTool !== 'street' || snapshot.streetDrawMode !== 'smart')
+    ) {
+      this.cancelStreetPolyDraft();
+    }
     if (this.streetGridDraft && effectiveTool !== 'streetGrid') {
       this.cancelStreetGridDraft();
     }
@@ -1033,17 +1278,27 @@ export class ObjectsLayerController {
     const pathStyleSignature = `${snapshot.pathKind}:${snapshot.pathStrokeWidthDoc}:${snapshot.pathColor}:${snapshot.pathSmooth}:${snapshot.pathDashed}:${snapshot.pathTapered}`;
     const cityToolSignature = [
       snapshot.districtMode,
+      snapshot.districtBlockType,
+      snapshot.districtWealthTier,
+      snapshot.districtMaterial,
+      snapshot.districtWingDepthDoc,
+      snapshot.districtAdaptPerimeter,
       snapshot.districtDiameterDoc,
+      snapshot.buildingPresetKind,
       snapshot.buildingShape,
       snapshot.buildingWidthDoc,
       snapshot.buildingHeightDoc,
       snapshot.buildingRotationDeg,
       snapshot.buildingRoofColor,
+      snapshot.buildingWealthTier,
+      snapshot.buildingMaterial,
       snapshot.buildingAutoAlign,
       snapshot.buildingRenderStyle,
       snapshot.streetPathKind,
       snapshot.streetStrokeWidthDoc,
       snapshot.streetSnapEnabled,
+      snapshot.streetDrawMode,
+      snapshot.streetHugEnabled,
       snapshot.streetGridStyle,
       snapshot.streetGridSpacingDoc,
       snapshot.streetGridAngleDeg,
@@ -1511,6 +1766,7 @@ export class ObjectsLayerController {
       this.cursorInside &&
       !this.pathDraft &&
       !this.wallPolyDraft &&
+      !this.streetPolyDraft &&
       !inlineActive;
     if (showPathCursor) {
       let radius = Math.max(3, snapshot.pathStrokeWidthDoc * 0.5);
@@ -1536,7 +1792,11 @@ export class ObjectsLayerController {
       dirty = true;
     }
 
-    const showDistrictCursor = effectiveTool === 'district' && this.cursorInside && !inlineActive;
+    const showDistrictCursor =
+      effectiveTool === 'district' &&
+      snapshot.districtMode !== 'block' &&
+      this.cursorInside &&
+      !inlineActive;
     if (showDistrictCursor) {
       const isErase = snapshot.districtMode === 'erase';
       this.districtBrushCircle.setAttrs({
@@ -1567,6 +1827,16 @@ export class ObjectsLayerController {
           snapshot.buildingRotationDeg,
           snapshot.buildingAutoAlign
         );
+        const isResidentialShape =
+          snapshot.buildingPresetKind === 'rect' ||
+          snapshot.buildingPresetKind === 'l-shape' ||
+          snapshot.buildingPresetKind === 'courtyard';
+        const ghostBlockStyle =
+          snapshot.buildingPresetKind === 'bank'
+            ? 'bank'
+            : snapshot.buildingPresetKind === 'sawmill'
+              ? 'sawmill'
+              : undefined;
         const ghostBldg: BuildingObject = {
           id: '__ghost-building__',
           type: 'building',
@@ -1577,6 +1847,10 @@ export class ObjectsLayerController {
           height: snapshot.buildingHeightDoc,
           rotationDeg,
           roofColor: snapshot.buildingRoofColor,
+          ...(isResidentialShape
+            ? { wealthTier: snapshot.buildingWealthTier }
+            : { material: snapshot.buildingMaterial }),
+          ...(ghostBlockStyle ? { blockStyle: ghostBlockStyle } : {}),
           ...(snapshot.buildingRenderStyle !== 'auto'
             ? { renderStyle: snapshot.buildingRenderStyle }
             : {})
@@ -1746,7 +2020,15 @@ export class ObjectsLayerController {
           const bObj = konvaShape.getAttr('buildingObject') as BuildingObject | undefined;
           if (!bObj) return;
           ctx.beginPath();
-          ctx.rect(-bObj.width * 0.5, -bObj.height * 0.5, bObj.width, bObj.height);
+          if (bObj.shape === 'polygon' && bObj.polygon && bObj.polygon.length >= 6) {
+            const pCount = Math.floor(bObj.polygon.length / 2);
+            ctx.moveTo(bObj.polygon[0], bObj.polygon[1]);
+            for (let i = 1; i < pCount; i += 1) {
+              ctx.lineTo(bObj.polygon[i * 2], bObj.polygon[i * 2 + 1]);
+            }
+          } else {
+            ctx.rect(-bObj.width * 0.5, -bObj.height * 0.5, bObj.width, bObj.height);
+          }
           ctx.closePath();
           ctx.fillStrokeShape(konvaShape);
         }
@@ -1781,7 +2063,13 @@ export class ObjectsLayerController {
           const pObj = konvaShape.getAttr('plazaObject') as PlazaObject | undefined;
           if (!pObj) return;
           ctx.beginPath();
-          if (pObj.shape === 'circle') {
+          if (pObj.shape === 'polygon' && pObj.polygon && pObj.polygon.length >= 6) {
+            const pCount = Math.floor(pObj.polygon.length / 2);
+            ctx.moveTo(pObj.polygon[0], pObj.polygon[1]);
+            for (let i = 1; i < pCount; i += 1) {
+              ctx.lineTo(pObj.polygon[i * 2], pObj.polygon[i * 2 + 1]);
+            }
+          } else if (pObj.shape === 'circle') {
             ctx.ellipse(0, 0, pObj.width * 0.5, pObj.height * 0.5, 0, 0, Math.PI * 2);
           } else {
             ctx.rect(-pObj.width * 0.5, -pObj.height * 0.5, pObj.width, pObj.height);
@@ -2042,13 +2330,28 @@ export class ObjectsLayerController {
       } else if (prev.type === 'building') {
         const nextWidth = Math.max(8, Number((prev.width * scaleX).toFixed(2)));
         const nextHeight = Math.max(8, Number((prev.height * scaleY).toFixed(2)));
+        const scaleFlatPoly = (pts?: readonly number[]) => {
+          if (!pts || pts.length < 6) return undefined;
+          const out: number[] = [];
+          for (let i = 0; i < pts.length; i += 2) {
+            out.push(
+              Number((pts[i] * scaleX).toFixed(2)),
+              Number((pts[i + 1] * scaleY).toFixed(2))
+            );
+          }
+          return out;
+        };
         next = {
           ...prev,
           x: nextX,
           y: nextY,
           width: nextWidth,
           height: nextHeight,
-          rotationDeg: nextRotation
+          rotationDeg: nextRotation,
+          ...(prev.polygon ? { polygon: scaleFlatPoly(prev.polygon) } : {}),
+          ...(prev.courtyardPolygon
+            ? { courtyardPolygon: scaleFlatPoly(prev.courtyardPolygon) }
+            : {})
         };
         node.setAttr('buildingObject', next);
         node.setAttrs({
@@ -2061,13 +2364,20 @@ export class ObjectsLayerController {
       } else if (prev.type === 'plaza') {
         const nextWidth = Math.max(20, Number((prev.width * scaleX).toFixed(2)));
         const nextHeight = Math.max(20, Number((prev.height * scaleY).toFixed(2)));
+        const nextPoly =
+          prev.polygon && prev.polygon.length >= 6
+            ? prev.polygon.map((c, idx) =>
+                Number((c * (idx % 2 === 0 ? scaleX : scaleY)).toFixed(2))
+              )
+            : undefined;
         next = {
           ...prev,
           x: nextX,
           y: nextY,
           width: nextWidth,
           height: nextHeight,
-          rotationDeg: nextRotation
+          rotationDeg: nextRotation,
+          ...(nextPoly ? { polygon: nextPoly } : {})
         };
         node.setAttr('plazaObject', next);
         node.setAttrs({
@@ -2385,6 +2695,8 @@ export class ObjectsLayerController {
         this.commitPathDraft();
       } else if (this.wallPolyDraft?.dragging) {
         this.handleWallPolyPointerUp();
+      } else if (this.streetPolyDraft?.dragging) {
+        this.handleStreetPolyPointerUp();
       } else if (this.districtDraft) {
         this.commitDistrictDraft();
       } else if (this.streetGridDraft) {
@@ -2493,16 +2805,27 @@ export class ObjectsLayerController {
         const toleranceDoc = clampNumber(snap.streetStrokeWidthDoc * 0.25, 1.5, 5);
         const simplified = simplifyPolyline(draft.points, toleranceDoc);
         if (simplified.length >= 4) {
+          const isWaterPath =
+            snap.streetPathKind === 'canal' || snap.streetPathKind === 'river';
+          const finalPoints =
+            snap.streetHugEnabled && !isWaterPath
+              ? routeManorLordsRoad(snap.doc, simplified, {
+                  strokeWidthDoc: snap.streetStrokeWidthDoc,
+                  kind: snap.streetPathKind,
+                  hugEnabled: true,
+                  isFreehand: true
+                }).points
+              : simplified;
           const defaults = getPathKindDefaults(snap.streetPathKind, snap.doc.theme);
           const streetObj = createPathObject({
             layerId: draft.layerId,
             kind: snap.streetPathKind,
-            points: simplified,
+            points: finalPoints,
             strokeWidthDoc: snap.streetStrokeWidthDoc,
             color: defaults.color,
-            smooth: snap.streetPathKind === 'canal',
+            smooth: isWaterPath,
             dashed: false,
-            tapered: false,
+            tapered: snap.streetPathKind === 'river',
             opacity: 1,
             theme: snap.doc.theme
           });
@@ -2904,6 +3227,243 @@ export class ObjectsLayerController {
     this.layers.overlayLayer.batchDraw();
   }
 
+  private cancelBlockPolyDraft(): void {
+    if (!this.blockPolyDraft) return;
+    this.blockPolyDraft = null;
+    this.detachPathWindowFallback();
+    this.blockPolyPreviewShape.visible(false);
+    this.streetSnapRing.visible(false);
+    this.updateGhost(this.store.getSnapshot(), this.store.getEffectiveTool());
+    this.layers.overlayLayer.batchDraw();
+  }
+
+  private snapBlockCursorPoint(
+    snap: EditorSnapshot,
+    docX: number,
+    docY: number,
+    anchor?: Point2D,
+    shiftKey = false,
+    allowCloseLoop = false,
+    firstPoint?: Point2D
+  ): {
+    point: Point2D;
+    snapClosed: boolean;
+    snappedSurroundings: boolean;
+  } {
+    const { space } = snap.doc.manifest;
+    let x = clampNumber(docX, 0, space.width);
+    let y = clampNumber(docY, 0, space.height);
+
+    if (allowCloseLoop && firstPoint) {
+      if (Math.hypot(x - firstPoint.x, y - firstPoint.y) <= 18) {
+        return {
+          point: { x: firstPoint.x, y: firstPoint.y },
+          snapClosed: true,
+          snappedSurroundings: false
+        };
+      }
+    }
+
+    if (shiftKey && anchor) {
+      const snappedAngle = snapWallSegmentAngle(anchor.x, anchor.y, x, y, 15);
+      return {
+        point: {
+          x: Number(clampNumber(snappedAngle.x, 0, space.width).toFixed(2)),
+          y: Number(clampNumber(snappedAngle.y, 0, space.height).toFixed(2))
+        },
+        snapClosed: false,
+        snappedSurroundings: false
+      };
+    }
+
+    const sHit = snapBlockVertexToSurroundings(snap.doc, x, y, 18);
+    if (sHit.snapped) {
+      x = clampNumber(sHit.x, 0, space.width);
+      y = clampNumber(sHit.y, 0, space.height);
+    }
+
+    return {
+      point: { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)) },
+      snapClosed: false,
+      snappedSurroundings: sHit.snapped
+    };
+  }
+
+  private commitBlockPolyDraft(): void {
+    const draft = this.blockPolyDraft;
+    if (!draft) return;
+    this.blockPolyDraft = null;
+    this.detachPathWindowFallback();
+    this.blockPolyPreviewShape.visible(false);
+    this.streetSnapRing.visible(false);
+
+    const snap = this.store.getSnapshot();
+    if (!this.store.isLayerEditable(draft.layerId)) {
+      this.notifyLockedOrHiddenLayer(draft.layerId, snap.doc.manifest.layers, 'Quartieri ed Edifici');
+      this.updateGhost(snap, this.store.getEffectiveTool());
+      this.layers.overlayLayer.batchDraw();
+      return;
+    }
+
+    if (draft.points.length >= 6) {
+      const blockSeed =
+        (snap.doc.manifest.terrain.seed ^
+          Math.round(draft.points[0] * 31 + draft.points[1] * 67) ^
+          (snap.doc.manifest.revision * 97 + snap.doc.manifest.objects.length * 13)) >>>
+        0;
+      const created = buildPolygonBlockObjects(snap.doc, draft.points, {
+        blockType: snap.districtBlockType,
+        wealthTier: snap.districtWealthTier,
+        material: snap.districtMaterial,
+        wingDepthDoc: snap.districtWingDepthDoc,
+        preset: snap.districtPreset,
+        density: snap.districtDensity,
+        buildingScale: snap.districtBuildingScale,
+        irregularity: snap.districtIrregularity,
+        renderStyle: snap.districtRenderStyle,
+        adaptToSurroundings: snap.districtAdaptPerimeter,
+        layerId: draft.layerId,
+        vectorLayerId: draft.vectorLayerId,
+        seed: blockSeed
+      });
+      if (created.length > 0) {
+        this.store.executeCommand(
+          new AddObjectsBatchCommand(created, { label: 'Crea isolato / lotto' })
+        );
+        this.store.selectObject(created[created.length - 1].id);
+      } else {
+        this.store.setStatusNotice({
+          tone: 'info',
+          text: 'Area troppo stretta o in acqua per creare l’isolato.'
+        });
+      }
+    }
+
+    this.updateGhost(this.store.getSnapshot(), this.store.getEffectiveTool());
+    this.layers.overlayLayer.batchDraw();
+  }
+
+  private cancelStreetPolyDraft(): void {
+    if (!this.streetPolyDraft) return;
+    this.streetPolyDraft = null;
+    this.detachPathWindowFallback();
+    this.streetPolyPreviewShape.visible(false);
+    this.streetSnapRing.visible(false);
+    this.updateGhost(this.store.getSnapshot(), this.store.getEffectiveTool());
+    this.layers.overlayLayer.batchDraw();
+  }
+
+  private snapStreetCursorPoint(
+    snap: EditorSnapshot,
+    docX: number,
+    docY: number,
+    anchor?: Point2D,
+    shiftKey = false
+  ): { point: Point2D; endpointSnap: { x: number; y: number; snapped: boolean } | null } {
+    const { space } = snap.doc.manifest;
+    let x = clampNumber(docX, 0, space.width);
+    let y = clampNumber(docY, 0, space.height);
+    let endpointSnap: { x: number; y: number; snapped: boolean } | null = null;
+
+    if (shiftKey && anchor) {
+      const snappedAngle = snapWallSegmentAngle(anchor.x, anchor.y, x, y, 15);
+      x = clampNumber(snappedAngle.x, 0, space.width);
+      y = clampNumber(snappedAngle.y, 0, space.height);
+    } else {
+      const resolvedSnap = this.resolveSnapForLineTool(snap, 'street', x, y);
+      if (resolvedSnap && resolvedSnap.hit.snapped) {
+        x = resolvedSnap.hit.x;
+        y = resolvedSnap.hit.y;
+        endpointSnap = resolvedSnap.hit;
+      }
+    }
+
+    return {
+      point: { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)) },
+      endpointSnap
+    };
+  }
+
+  private commitStreetPolyDraft(): void {
+    const draft = this.streetPolyDraft;
+    if (!draft) return;
+    this.streetPolyDraft = null;
+    this.detachPathWindowFallback();
+    this.streetPolyPreviewShape.visible(false);
+    this.streetSnapRing.visible(false);
+
+    const snap = this.store.getSnapshot();
+    if (!this.store.isLayerEditable(draft.layerId)) {
+      this.notifyLockedOrHiddenLayer(draft.layerId, snap.doc.manifest.layers, 'Strade, Piazze e Mura');
+      this.updateGhost(snap, this.store.getEffectiveTool());
+      this.layers.overlayLayer.batchDraw();
+      return;
+    }
+
+    if (draft.points.length >= 4 && computePolylineLength(draft.points) >= 4) {
+      const kind = snap.streetPathKind;
+      const isWaterPath = kind === 'canal' || kind === 'river';
+      const routed = routeManorLordsRoad(snap.doc, draft.points, {
+        strokeWidthDoc: snap.streetStrokeWidthDoc,
+        kind,
+        hugEnabled: snap.streetHugEnabled,
+        isFreehand: false
+      });
+      const finalPoints = routed.points.length >= 4 ? routed.points : draft.points;
+      const defaults = getPathKindDefaults(kind, snap.doc.theme);
+      const streetObj = createPathObject({
+        layerId: draft.layerId,
+        kind,
+        points: finalPoints,
+        strokeWidthDoc: snap.streetStrokeWidthDoc,
+        color: defaults.color,
+        smooth: isWaterPath,
+        dashed: false,
+        tapered: kind === 'river',
+        opacity: 1,
+        theme: snap.doc.theme
+      });
+      this.store.executeCommand(
+        new AddObjectCommand(
+          streetObj,
+          undefined,
+          undefined,
+          `Aggiungi ${getDefaultObjectLabel(streetObj)}`
+        )
+      );
+      this.store.selectObject(streetObj.id);
+    }
+
+    this.updateGhost(this.store.getSnapshot(), this.store.getEffectiveTool());
+    this.layers.overlayLayer.batchDraw();
+  }
+
+  private handleStreetPolyPointerUp(finalPoint?: Point2D): void {
+    const draft = this.streetPolyDraft;
+    if (!draft) return;
+    const wasDragging = draft.dragging;
+    const dragStart = draft.dragStartDoc;
+    draft.dragging = false;
+    draft.dragStartDoc = null;
+    if (!wasDragging || !dragStart) return;
+
+    const snap = this.store.getSnapshot();
+    const anchor =
+      draft.points.length >= 2
+        ? { x: draft.points[draft.points.length - 2], y: draft.points[draft.points.length - 1] }
+        : undefined;
+    const endRes = finalPoint
+      ? this.snapStreetCursorPoint(snap, finalPoint.x, finalPoint.y, anchor, draft.shiftKey)
+      : { point: draft.cursor ?? dragStart, endpointSnap: null };
+    const endPt = endRes.point;
+    const dragDist = Math.hypot(endPt.x - dragStart.x, endPt.y - dragStart.y);
+
+    if (draft.points.length === 2 && dragDist >= 18) {
+      draft.points.push(endPt.x, endPt.y);
+      this.commitStreetPolyDraft();
+    }
+  }
+
   cancelActiveInteraction(): boolean {
     let cancelled = false;
     if (this.pathDraft) {
@@ -2912,6 +3472,14 @@ export class ObjectsLayerController {
     }
     if (this.wallPolyDraft) {
       this.cancelWallPolyDraft();
+      cancelled = true;
+    }
+    if (this.blockPolyDraft) {
+      this.cancelBlockPolyDraft();
+      cancelled = true;
+    }
+    if (this.streetPolyDraft) {
+      this.cancelStreetPolyDraft();
       cancelled = true;
     }
     if (this.districtDraft) {
@@ -3099,6 +3667,51 @@ export class ObjectsLayerController {
         return true;
       }
 
+      if (tool === 'street' && snap.streetDrawMode === 'smart') {
+        const shiftKey = Boolean(ctx.event.shiftKey);
+        if (this.streetPolyDraft) {
+          const draft = this.streetPolyDraft;
+          const lastX = draft.points[draft.points.length - 2];
+          const lastY = draft.points[draft.points.length - 1];
+          const res = this.snapStreetCursorPoint(
+            snap,
+            ctx.docX,
+            ctx.docY,
+            { x: lastX, y: lastY },
+            shiftKey
+          );
+          if (Math.hypot(res.point.x - lastX, res.point.y - lastY) >= 4) {
+            draft.points.push(res.point.x, res.point.y);
+          }
+          draft.cursor = res.point;
+          draft.dragStartDoc = res.point;
+          draft.dragging = true;
+          draft.shiftKey = shiftKey;
+          draft.pointerId = pointerId;
+          this.streetPolyPreviewShape.moveToTop();
+          this.layers.overlayLayer.batchDraw();
+          return true;
+        }
+
+        const res = this.snapStreetCursorPoint(snap, ctx.docX, ctx.docY, undefined, false);
+        this.streetPolyDraft = {
+          points: [res.point.x, res.point.y],
+          cursor: res.point,
+          layerId: targetLayerId,
+          dragStartDoc: res.point,
+          dragging: true,
+          shiftKey,
+          pointerId
+        };
+        this.pathCursorRing.visible(false);
+        this.streetSnapRing.visible(false);
+        this.streetPolyPreviewShape.visible(true);
+        this.streetPolyPreviewShape.moveToTop();
+        this.attachPathWindowFallback();
+        this.layers.overlayLayer.batchDraw();
+        return true;
+      }
+
       let startX = ctx.docX;
       let startY = ctx.docY;
       const resolvedSnap = this.resolveSnapForLineTool(snap, tool, startX, startY);
@@ -3127,6 +3740,7 @@ export class ObjectsLayerController {
         return false;
       }
       const targetLayerId = this.store.resolveTargetLayerIdForNewObject('building');
+      const vectorLayerId = this.store.resolveTargetLayerIdForNewObject('plaza');
       if (!this.store.isLayerEditable(targetLayerId)) {
         this.notifyLockedOrHiddenLayer(
           targetLayerId,
@@ -3136,6 +3750,56 @@ export class ObjectsLayerController {
         return true;
       }
       const pointerId = 'pointerId' in ctx.event ? ctx.event.pointerId : null;
+
+      if (snap.districtMode === 'block') {
+        const shiftKey = Boolean(ctx.event.shiftKey);
+        if (this.blockPolyDraft) {
+          const draft = this.blockPolyDraft;
+          const lastX = draft.points[draft.points.length - 2];
+          const lastY = draft.points[draft.points.length - 1];
+          const res = this.snapBlockCursorPoint(
+            snap,
+            ctx.docX,
+            ctx.docY,
+            { x: lastX, y: lastY },
+            shiftKey,
+            draft.points.length >= 6,
+            { x: draft.points[0], y: draft.points[1] }
+          );
+          if (res.snapClosed) {
+            this.commitBlockPolyDraft();
+            return true;
+          }
+          if (Math.hypot(res.point.x - lastX, res.point.y - lastY) >= 4) {
+            draft.points.push(res.point.x, res.point.y);
+          }
+          draft.cursor = res.point;
+          draft.shiftKey = shiftKey;
+          draft.snapClosed = false;
+          draft.pointerId = pointerId;
+          this.blockPolyPreviewShape.moveToTop();
+          this.layers.overlayLayer.batchDraw();
+          return true;
+        }
+
+        const res = this.snapBlockCursorPoint(snap, ctx.docX, ctx.docY, undefined, false, false);
+        this.blockPolyDraft = {
+          points: [res.point.x, res.point.y],
+          cursor: res.point,
+          layerId: targetLayerId,
+          vectorLayerId,
+          shiftKey,
+          snapClosed: false,
+          pointerId
+        };
+        this.districtBrushCircle.visible(false);
+        this.blockPolyPreviewShape.visible(true);
+        this.blockPolyPreviewShape.moveToTop();
+        this.attachPathWindowFallback();
+        this.layers.overlayLayer.batchDraw();
+        return true;
+      }
+
       const sx = Number(ctx.docX.toFixed(2));
       const sy = Number(ctx.docY.toFixed(2));
       this.districtDraft = {
@@ -3210,6 +3874,16 @@ export class ObjectsLayerController {
         snap.buildingRotationDeg,
         snap.buildingAutoAlign
       );
+      const isResidentialShape =
+        snap.buildingPresetKind === 'rect' ||
+        snap.buildingPresetKind === 'l-shape' ||
+        snap.buildingPresetKind === 'courtyard';
+      const singleBlockStyle =
+        snap.buildingPresetKind === 'bank'
+          ? 'bank'
+          : snap.buildingPresetKind === 'sawmill'
+            ? 'sawmill'
+            : undefined;
       const bldg = createBuildingObject({
         layerId: targetLayerId,
         shape: snap.buildingShape,
@@ -3219,6 +3893,10 @@ export class ObjectsLayerController {
         height: snap.buildingHeightDoc,
         rotationDeg,
         roofColor: snap.buildingRoofColor,
+        ...(isResidentialShape
+          ? { wealthTier: snap.buildingWealthTier }
+          : { material: snap.buildingMaterial }),
+        ...(singleBlockStyle ? { blockStyle: singleBlockStyle } : {}),
         ...(snap.buildingRenderStyle !== 'auto'
           ? { renderStyle: snap.buildingRenderStyle }
           : {})
@@ -3389,6 +4067,74 @@ export class ObjectsLayerController {
     const snap = this.store.getSnapshot();
     const tool = snap.spacePanActive ? 'hand' : snap.activeTool;
 
+    if (this.blockPolyDraft && tool === 'district') {
+      const draft = this.blockPolyDraft;
+      draft.shiftKey = Boolean(ctx.event.shiftKey);
+      const anchor =
+        draft.points.length >= 2
+          ? { x: draft.points[draft.points.length - 2], y: draft.points[draft.points.length - 1] }
+          : undefined;
+      const firstPoint =
+        draft.points.length >= 2 ? { x: draft.points[0], y: draft.points[1] } : undefined;
+      const res = this.snapBlockCursorPoint(
+        snap,
+        ctx.docX,
+        ctx.docY,
+        anchor,
+        draft.shiftKey,
+        draft.points.length >= 6,
+        firstPoint
+      );
+      draft.cursor = res.point;
+      draft.snapClosed = res.snapClosed;
+      this.streetSnapRing.setAttrs({
+        visible: res.snappedSurroundings && !res.snapClosed,
+        x: res.point.x,
+        y: res.point.y,
+        radius: 8,
+        stroke: '#E0BB79',
+        fill: 'rgba(224, 187, 121, 0.18)'
+      });
+      if (res.snappedSurroundings && !res.snapClosed) {
+        this.streetSnapRing.moveToTop();
+      }
+      this.blockPolyPreviewShape.moveToTop();
+      this.layers.overlayLayer.batchDraw();
+      return;
+    }
+
+    if (this.streetPolyDraft && tool === 'street') {
+      const draft = this.streetPolyDraft;
+      draft.shiftKey = Boolean(ctx.event.shiftKey);
+      const anchor =
+        draft.points.length >= 2
+          ? { x: draft.points[draft.points.length - 2], y: draft.points[draft.points.length - 1] }
+          : undefined;
+      const res = this.snapStreetCursorPoint(snap, ctx.docX, ctx.docY, anchor, draft.shiftKey);
+      draft.cursor = res.point;
+      const showEndpointSnap = Boolean(res.endpointSnap?.snapped);
+      this.streetSnapRing.setAttrs({
+        visible: showEndpointSnap,
+        x: res.endpointSnap?.x ?? 0,
+        y: res.endpointSnap?.y ?? 0,
+        radius: Math.max(8, snap.streetStrokeWidthDoc * 0.65),
+        stroke:
+          snap.streetPathKind === 'canal' || snap.streetPathKind === 'river'
+            ? '#9CDEEF'
+            : '#E0BB79',
+        fill:
+          snap.streetPathKind === 'canal' || snap.streetPathKind === 'river'
+            ? 'rgba(156, 222, 239, 0.18)'
+            : 'rgba(224, 187, 121, 0.18)'
+      });
+      if (showEndpointSnap) {
+        this.streetSnapRing.moveToTop();
+      }
+      this.streetPolyPreviewShape.moveToTop();
+      this.layers.overlayLayer.batchDraw();
+      return;
+    }
+
     if (this.wallPolyDraft && tool === 'cityWall') {
       const draft = this.wallPolyDraft;
       draft.shiftKey = Boolean(ctx.event.shiftKey);
@@ -3524,6 +4270,8 @@ export class ObjectsLayerController {
       this.commitPathDraft({ x: clampedX, y: clampedY });
     } else if (this.wallPolyDraft) {
       this.handleWallPolyPointerUp({ x: clampedX, y: clampedY });
+    } else if (this.streetPolyDraft) {
+      this.handleStreetPolyPointerUp({ x: clampedX, y: clampedY });
     } else if (this.districtDraft) {
       this.commitDistrictDraft({ x: clampedX, y: clampedY });
     } else if (this.streetGridDraft) {
@@ -3550,6 +4298,22 @@ export class ObjectsLayerController {
         this.commitWallPolyDraft(false);
       } else {
         this.cancelWallPolyDraft();
+      }
+      return;
+    }
+    if (tool === 'district' && this.blockPolyDraft) {
+      if (this.blockPolyDraft.points.length >= 6) {
+        this.commitBlockPolyDraft();
+      } else {
+        this.cancelBlockPolyDraft();
+      }
+      return;
+    }
+    if (tool === 'street' && this.streetPolyDraft) {
+      if (this.streetPolyDraft.points.length >= 4) {
+        this.commitStreetPolyDraft();
+      } else {
+        this.cancelStreetPolyDraft();
       }
       return;
     }
@@ -3601,7 +4365,62 @@ export class ObjectsLayerController {
         return true;
       }
     }
-    if (e.key === 'Escape' && (this.pathDraft || this.wallPolyDraft || this.districtDraft || this.streetGridDraft)) {
+    if (this.blockPolyDraft) {
+      if (e.key === 'Escape') {
+        e.preventDefault?.();
+        this.cancelActiveInteraction();
+        return true;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault?.();
+        if (this.blockPolyDraft.points.length >= 6) {
+          this.commitBlockPolyDraft();
+        } else {
+          this.cancelBlockPolyDraft();
+        }
+        return true;
+      }
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault?.();
+        this.blockPolyDraft.points.splice(-2, 2);
+        if (this.blockPolyDraft.points.length < 2) {
+          this.cancelBlockPolyDraft();
+        } else {
+          this.blockPolyDraft.snapClosed = false;
+          this.blockPolyPreviewShape.moveToTop();
+          this.layers.overlayLayer.batchDraw();
+        }
+        return true;
+      }
+    }
+    if (this.streetPolyDraft) {
+      if (e.key === 'Escape') {
+        e.preventDefault?.();
+        this.cancelActiveInteraction();
+        return true;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault?.();
+        if (this.streetPolyDraft.points.length >= 4) {
+          this.commitStreetPolyDraft();
+        } else {
+          this.cancelStreetPolyDraft();
+        }
+        return true;
+      }
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault?.();
+        this.streetPolyDraft.points.splice(-2, 2);
+        if (this.streetPolyDraft.points.length < 2) {
+          this.cancelStreetPolyDraft();
+        } else {
+          this.streetPolyPreviewShape.moveToTop();
+          this.layers.overlayLayer.batchDraw();
+        }
+        return true;
+      }
+    }
+    if (e.key === 'Escape' && (this.pathDraft || this.wallPolyDraft || this.blockPolyDraft || this.streetPolyDraft || this.districtDraft || this.streetGridDraft)) {
       e.preventDefault?.();
       this.cancelActiveInteraction();
       return true;
@@ -3645,6 +4464,8 @@ export class ObjectsLayerController {
     this.detachPathWindowFallback();
     this.pathDraft = null;
     this.wallPolyDraft = null;
+    this.blockPolyDraft = null;
+    this.streetPolyDraft = null;
     this.districtDraft = null;
     this.streetGridDraft = null;
 
@@ -3656,6 +4477,8 @@ export class ObjectsLayerController {
     this.streetSnapRing.destroy();
     this.pathPreviewShape.destroy();
     this.wallPolyPreviewShape.destroy();
+    this.blockPolyPreviewShape.destroy();
+    this.streetPolyPreviewShape.destroy();
     this.districtStrokePreview.destroy();
     this.districtBrushCircle.destroy();
     this.cityGhostShape.destroy();

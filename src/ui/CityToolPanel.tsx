@@ -1,32 +1,77 @@
 import { useId } from 'react';
 import { getCityThemePalette } from '../city/geometry';
+import { PolygonBlockType } from '../city/polygonBlockBuilder';
 import { DISTRICT_PRESETS, DistrictPresetId } from '../city/smartDistrictBrush';
 import { StreetGridStyle } from '../city/streetGridTool';
 import { WallDrawMode } from '../city/wallGeometry';
 import {
+  BuildingMaterial,
   BuildingRenderStyle,
-  BuildingShape,
+  BuildingWealthTier,
   PlazaCenterpiece,
   PlazaShape,
   WallStyle,
   WallTowerShape
 } from '../model/document';
-import { getBuildingShapeLabel, getPlazaShapeLabel } from '../objects/objectCommands';
+import { getPlazaShapeLabel } from '../objects/objectCommands';
 import { SyncedRangeField, normalizeColorHex } from '../objects/uiControls';
-import { EditorStore, UrbanStreetKind, useEditorStore } from '../state/editorStore';
+import {
+  EditorStore,
+  SingleBuildingPresetKind,
+  StreetDrawMode,
+  UrbanStreetKind,
+  useEditorStore
+} from '../state/editorStore';
 import { CityEnvIcon } from './icons';
 
 export interface CityToolPanelProps {
   store: EditorStore;
 }
 
-const BUILDING_SHAPE_OPTIONS: ReadonlyArray<{ id: BuildingShape; label: string }> = [
+const POLYGON_BLOCK_OPTIONS: ReadonlyArray<{
+  id: PolygonBlockType;
+  label: string;
+  desc: string;
+}> = [
+  { id: 'burgage', label: 'Case (Lotti)', desc: 'Lotti residenziali stile Manor Lords con orti sul retro, orientati alle strade vicine.' },
+  { id: 'haussmann', label: 'Isolato Parigi', desc: 'Grande blocco continuo perimetrale con corte interna e tetti a colmo.' },
+  { id: 'perimeter-row', label: 'Cortina a schiera', desc: 'Edifici contigui lungo tutto il perimetro attorno a corte aperta.' },
+  { id: 'field', label: 'Campi coltivati', desc: 'Appezzamento agricolo con solchi paralleli, staccionata e fienile.' },
+  { id: 'sawmill', label: 'Segheria', desc: 'Piazzale con cataste di legname e capannone adattato al perimetro.' },
+  { id: 'workshop', label: 'Fabbrica / Forgia', desc: 'Opificio artigianale o forgia con cortile di lavorazione.' },
+  { id: 'bank', label: 'Banca / Palazzo', desc: 'Complesso monumentale poligonale su misura con lanterna centrale.' },
+  { id: 'plaza-area', label: 'Piazza su misura', desc: 'Piazza lastricata poligonale fusa con le strade e gli isolati circostanti.' }
+];
+
+const WEALTH_TIER_OPTIONS: ReadonlyArray<{
+  tier: BuildingWealthTier;
+  short: string;
+  desc: string;
+}> = [
+  { tier: 1, short: 'I · Umile', desc: 'Catapecchie rustiche e capanne in legno/paglia.' },
+  { tier: 2, short: 'II · Popolare', desc: 'Case artigiane solide in cotto e travi.' },
+  { tier: 3, short: 'III · Borghese', desc: 'Palazzetti con cornici in pietra e cortili curati.' },
+  { tier: 4, short: 'IV · Nobile', desc: 'Dimore signorili e grandi palazzi parigini.' }
+];
+
+const MATERIAL_OPTIONS: ReadonlyArray<{ id: BuildingMaterial; label: string }> = [
+  { id: 'wood', label: 'Legno' },
+  { id: 'stone', label: 'Pietra' },
+  { id: 'marble', label: 'Marmo' }
+];
+
+const SINGLE_BUILDING_OPTIONS: ReadonlyArray<{
+  id: SingleBuildingPresetKind;
+  label: string;
+}> = [
   { id: 'rect', label: 'Casa' },
   { id: 'l-shape', label: 'Palazzo a L' },
   { id: 'courtyard', label: 'Corte interna' },
+  { id: 'cathedral', label: 'Chiesa / Cattedrale' },
   { id: 'tower', label: 'Torre' },
-  { id: 'cathedral', label: 'Cattedrale' },
-  { id: 'market', label: 'Mercato' }
+  { id: 'market', label: 'Mercato' },
+  { id: 'bank', label: 'Banca' },
+  { id: 'sawmill', label: 'Segheria' }
 ];
 
 const RENDER_STYLE_OPTIONS: ReadonlyArray<{
@@ -43,10 +88,16 @@ const STREET_KIND_OPTIONS: ReadonlyArray<{
   label: string;
   desc: string;
 }> = [
-  { id: 'avenue', label: 'Viale', desc: 'Corso principale ampio con bordo marcato.' },
-  { id: 'road', label: 'Strada', desc: 'Via urbana ordinaria cui i quartieri si allineano.' },
+  { id: 'avenue', label: 'Viale', desc: 'Corso principale ampio con bordo marcato e ponti automatici.' },
+  { id: 'road', label: 'Strada', desc: 'Via urbana che aderisce agli edifici e genera ponti sull’acqua.' },
   { id: 'alley', label: 'Vicolo', desc: 'Passaggio stretto tra isolati interni.' },
-  { id: 'canal', label: 'Canale', desc: 'Via d’acqua con banchine in pietra.' }
+  { id: 'canal', label: 'Canale', desc: 'Via d’acqua con banchine in pietra aperta verso i fiumi.' },
+  { id: 'river', label: 'Fiume', desc: 'Corso d’acqua naturale affusolato cui strade e canali si raccordano.' }
+];
+
+const STREET_DRAW_MODE_OPTIONS: ReadonlyArray<{ id: StreetDrawMode; label: string }> = [
+  { id: 'smart', label: 'Tratti intelligenti' },
+  { id: 'freehand', label: 'Mano libera' }
 ];
 
 const GRID_STYLE_OPTIONS: ReadonlyArray<{
@@ -123,29 +174,59 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
   if (activeTool === 'district') {
     const activePreset =
       DISTRICT_PRESETS.find((p) => p.id === snap.districtPreset) ?? DISTRICT_PRESETS[0];
+    const activeBlock =
+      POLYGON_BLOCK_OPTIONS.find((b) => b.id === snap.districtBlockType) ?? POLYGON_BLOCK_OPTIONS[0];
+    const activeWealth =
+      WEALTH_TIER_OPTIONS.find((w) => w.tier === snap.districtWealthTier) ?? WEALTH_TIER_OPTIONS[1];
+    const blockNeedsWealth =
+      snap.districtBlockType === 'burgage' ||
+      snap.districtBlockType === 'haussmann' ||
+      snap.districtBlockType === 'perimeter-row';
+    const blockMaterialChoices =
+      snap.districtBlockType === 'sawmill' || snap.districtBlockType === 'workshop'
+        ? MATERIAL_OPTIONS.filter((m) => m.id === 'wood' || m.id === 'stone')
+        : snap.districtBlockType === 'bank'
+          ? MATERIAL_OPTIONS.filter((m) => m.id === 'stone' || m.id === 'marble')
+          : [];
 
     return (
       <div className="panel-group">
-        <h3 className="panel-subheading">Quartiere intelligente</h3>
+        <h3 className="panel-subheading">Quartiere e Lotti</h3>
 
         <div className="form-field">
-          <span className="field-label">Azione pennello</span>
-          <div className="segmented-group" role="group" aria-label="Azione pennello quartiere">
+          <span className="field-label">Modalità</span>
+          <div
+            className="segmented-group"
+            style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+            role="group"
+            aria-label="Modalità quartiere e lotti"
+          >
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={snap.districtMode === 'block'}
+              onClick={() => store.setDistrictMode('block')}
+              style={{ fontSize: '13px', padding: '0 4px' }}
+            >
+              Lotto / Area
+            </button>
             <button
               type="button"
               className="segmented-btn"
               aria-pressed={snap.districtMode === 'paint'}
               onClick={() => store.setDistrictMode('paint')}
+              style={{ fontSize: '13px', padding: '0 4px' }}
             >
-              Dipingi case
+              Pennello
             </button>
             <button
               type="button"
               className="segmented-btn"
               aria-pressed={snap.districtMode === 'erase'}
               onClick={() => store.setDistrictMode('erase')}
+              style={{ fontSize: '13px', padding: '0 4px' }}
             >
-              Cancella edifici
+              Cancella
             </button>
           </div>
         </div>
@@ -153,8 +234,126 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
         <p className="panel-hint">
           {snap.districtMode === 'erase'
             ? 'Trascina sopra gli edifici esistenti per demolirli senza toccare strade, piazze e mura.'
-            : activePreset.description}
+            : snap.districtMode === 'block'
+              ? `${activeBlock.desc} Fai clic per posare i vertici del confine; clic sul primo nodo, Invio o doppio clic per chiudere.`
+              : activePreset.description}
         </p>
+
+        {snap.districtMode === 'block' ? (
+          <>
+            <div className="form-field">
+              <span className="field-label">Tipo di area / isolato</span>
+              <div className="city-shape-grid" role="group" aria-label="Tipo di isolato poligonale">
+                {POLYGON_BLOCK_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className="segmented-btn"
+                    aria-pressed={snap.districtBlockType === opt.id}
+                    onClick={() => store.setDistrictBlockType(opt.id)}
+                    style={{ fontSize: '13px', lineHeight: '18px' }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {blockNeedsWealth ? (
+              <div className="form-field">
+                <div className="slider-header">
+                  <span className="field-label">Livello di ricchezza</span>
+                  <span style={{ fontSize: '12px', color: 'var(--ui-muted)' }}>
+                    {activeWealth.short}
+                  </span>
+                </div>
+                <div className="city-shape-grid" role="group" aria-label="Livello di ricchezza isolato">
+                  {WEALTH_TIER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.tier}
+                      type="button"
+                      className="segmented-btn"
+                      aria-pressed={snap.districtWealthTier === opt.tier}
+                      onClick={() => store.setDistrictWealthTier(opt.tier)}
+                      style={{ fontSize: '13px', lineHeight: '18px' }}
+                    >
+                      {opt.short}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {blockMaterialChoices.length > 0 ? (
+              <div className="form-field">
+                <span className="field-label">Materiale costruzione</span>
+                <div
+                  className="segmented-group"
+                  style={{ gridTemplateColumns: `repeat(${blockMaterialChoices.length}, minmax(0, 1fr))` }}
+                  role="group"
+                  aria-label="Materiale isolato"
+                >
+                  {blockMaterialChoices.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className="segmented-btn"
+                      aria-pressed={snap.districtMaterial === opt.id}
+                      onClick={() => store.setDistrictMaterial(opt.id)}
+                      style={{ fontSize: '13px', lineHeight: '18px' }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {snap.districtBlockType === 'haussmann' || snap.districtBlockType === 'perimeter-row' ? (
+              <SyncedRangeField
+                label="Profondità ala"
+                value={snap.districtWingDepthDoc}
+                min={18}
+                max={72}
+                step={2}
+                unit="u"
+                onChange={(v) => store.setDistrictWingDepthDoc(v)}
+              />
+            ) : null}
+
+            <label className="pencil-check-row">
+              <input
+                type="checkbox"
+                checked={snap.districtAdaptPerimeter}
+                onChange={(e) => store.setDistrictAdaptPerimeter(e.target.checked)}
+              />
+              <span>Adatta automaticamente a strade, edifici e rive</span>
+            </label>
+
+            <div className="form-field">
+              <span className="field-label">Resa grafica</span>
+              <div
+                className="segmented-group"
+                style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+                role="group"
+                aria-label="Resa grafica isolato"
+              >
+                {RENDER_STYLE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className="segmented-btn"
+                    aria-pressed={snap.districtRenderStyle === opt.id}
+                    onClick={() => store.setDistrictRenderStyle(opt.id)}
+                    style={{ fontSize: '13px', lineHeight: '18px', padding: '0 4px' }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : null}
 
         {snap.districtMode === 'paint' ? (
           <div className="form-field">
@@ -178,15 +377,17 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
           </div>
         ) : null}
 
-        <SyncedRangeField
-          label="Diametro pennello"
-          value={snap.districtDiameterDoc}
-          min={28}
-          max={320}
-          step={4}
-          unit="u"
-          onChange={(v) => store.setDistrictDiameterDoc(v)}
-        />
+        {snap.districtMode !== 'block' ? (
+          <SyncedRangeField
+            label="Diametro pennello"
+            value={snap.districtDiameterDoc}
+            min={28}
+            max={320}
+            step={4}
+            unit="u"
+            onChange={(v) => store.setDistrictDiameterDoc(v)}
+          />
+        ) : null}
 
         {snap.districtMode === 'paint' ? (
           <>
@@ -263,24 +464,37 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
       snap.buildingRoofColor,
       palette.roofPalette[0] ?? '#9E4638'
     );
+    const isResidential =
+      snap.buildingPresetKind === 'rect' ||
+      snap.buildingPresetKind === 'l-shape' ||
+      snap.buildingPresetKind === 'courtyard';
+    const activeSingleOpt =
+      SINGLE_BUILDING_OPTIONS.find((o) => o.id === snap.buildingPresetKind) ??
+      SINGLE_BUILDING_OPTIONS[0];
+    const materialChoices =
+      snap.buildingPresetKind === 'bank'
+        ? MATERIAL_OPTIONS.filter((m) => m.id === 'stone' || m.id === 'marble')
+        : snap.buildingPresetKind === 'sawmill'
+          ? MATERIAL_OPTIONS.filter((m) => m.id === 'wood' || m.id === 'stone')
+          : MATERIAL_OPTIONS;
 
     return (
       <div className="panel-group">
         <h3 className="panel-subheading">Edificio singolo</h3>
         <p className="panel-hint">
-          {getBuildingShapeLabel(snap.buildingShape)}. Fai clic sulla carta per posizionare l’edificio.
+          {activeSingleOpt.label}. Fai clic sulla carta per posizionare l’edificio.
         </p>
 
         <div className="form-field">
-          <span className="field-label">Pianta edificio</span>
-          <div className="city-shape-grid" role="group" aria-label="Pianta edificio">
-            {BUILDING_SHAPE_OPTIONS.map((opt) => (
+          <span className="field-label">Tipo edificio</span>
+          <div className="city-shape-grid" role="group" aria-label="Tipo edificio singolo">
+            {SINGLE_BUILDING_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
                 className="segmented-btn"
-                aria-pressed={snap.buildingShape === opt.id}
-                onClick={() => store.setBuildingShape(opt.id)}
+                aria-pressed={snap.buildingPresetKind === opt.id}
+                onClick={() => store.setBuildingPresetKind(opt.id)}
                 style={{ fontSize: '13px', lineHeight: '18px' }}
               >
                 {opt.label}
@@ -288,6 +502,49 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
             ))}
           </div>
         </div>
+
+        {isResidential ? (
+          <div className="form-field">
+            <span className="field-label">Livello di ricchezza</span>
+            <div className="city-shape-grid" role="group" aria-label="Livello di ricchezza casa">
+              {WEALTH_TIER_OPTIONS.map((opt) => (
+                <button
+                  key={opt.tier}
+                  type="button"
+                  className="segmented-btn"
+                  aria-pressed={snap.buildingWealthTier === opt.tier}
+                  onClick={() => store.setBuildingWealthTier(opt.tier)}
+                  style={{ fontSize: '13px', lineHeight: '18px' }}
+                >
+                  {opt.short}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="form-field">
+            <span className="field-label">Materiale</span>
+            <div
+              className="segmented-group"
+              style={{ gridTemplateColumns: `repeat(${materialChoices.length}, minmax(0, 1fr))` }}
+              role="group"
+              aria-label="Materiale edificio"
+            >
+              {materialChoices.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="segmented-btn"
+                  aria-pressed={snap.buildingMaterial === opt.id}
+                  onClick={() => store.setBuildingMaterial(opt.id)}
+                  style={{ fontSize: '13px', lineHeight: '18px' }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <SyncedRangeField
           label="Larghezza"
@@ -406,10 +663,14 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
   if (activeTool === 'street') {
     const activeSpec =
       STREET_KIND_OPTIONS.find((s) => s.id === snap.streetPathKind) ?? STREET_KIND_OPTIONS[1];
+    const isRoadKind =
+      snap.streetPathKind === 'avenue' ||
+      snap.streetPathKind === 'road' ||
+      snap.streetPathKind === 'alley';
 
     return (
       <div className="panel-group">
-        <h3 className="panel-subheading">Strade e Canali</h3>
+        <h3 className="panel-subheading">Strade e Acque</h3>
 
         <div className="form-field">
           <span className="field-label">Tipo di arteria</span>
@@ -429,7 +690,30 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
           </div>
         </div>
 
-        <p className="panel-hint">{activeSpec.desc}</p>
+        <div className="form-field">
+          <span className="field-label">Tracciamento</span>
+          <div className="segmented-group" role="group" aria-label="Modalità tracciamento strada">
+            {STREET_DRAW_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className="segmented-btn"
+                aria-pressed={snap.streetDrawMode === opt.id}
+                onClick={() => store.setStreetDrawMode(opt.id)}
+                style={{ fontSize: '13px', padding: '0 6px' }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <p className="panel-hint">
+          {activeSpec.desc}{' '}
+          {snap.streetDrawMode === 'smart'
+            ? 'Fai clic per posare i nodi (o trascina per un tratto); Invio o doppio clic termina.'
+            : 'Trascina un tracciato continuo.'}
+        </p>
 
         <SyncedRangeField
           label="Larghezza carreggiata"
@@ -447,8 +731,19 @@ export function CityToolPanel({ store }: CityToolPanelProps) {
             checked={snap.streetSnapEnabled}
             onChange={(e) => store.setStreetSnapEnabled(e.target.checked)}
           />
-          <span>Aggancia automaticamente agli incroci</span>
+          <span>Aggancia automaticamente agli incroci e fiumi</span>
         </label>
+
+        {isRoadKind ? (
+          <label className="pencil-check-row">
+            <input
+              type="checkbox"
+              checked={snap.streetHugEnabled}
+              onChange={(e) => store.setStreetHugEnabled(e.target.checked)}
+            />
+            <span>Aderisci ai bordi di edifici, lotti e rive</span>
+          </label>
+        ) : null}
 
         <button
           type="button"

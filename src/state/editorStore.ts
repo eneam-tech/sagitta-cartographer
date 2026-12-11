@@ -18,8 +18,10 @@ import {
   TerrainTilePatch
 } from '../model/commands';
 import {
+  BuildingMaterial,
   BuildingRenderStyle,
   BuildingShape,
+  BuildingWealthTier,
   COVER_FIELDS,
   COVER_FOREST,
   COVER_NATURAL,
@@ -45,7 +47,13 @@ import {
   SetCityThemeCommand
 } from '../objects/objectCommands';
 import { MapTheme } from '../theme/theme';
-import { getCityThemePalette, pickDeterministicRoofColor } from '../city/geometry';
+import {
+  getCityThemePalette,
+  getMaterialStyle,
+  getWealthTierPalette,
+  pickDeterministicRoofColor
+} from '../city/geometry';
+import { PolygonBlockType } from '../city/polygonBlockBuilder';
 import { DistrictPresetId } from '../city/smartDistrictBrush';
 import { StreetGridStyle } from '../city/streetGridTool';
 import { WallDrawMode } from '../city/wallGeometry';
@@ -88,8 +96,18 @@ export type EditorTool =
 
 export type ElevationSubTool = 'raise' | 'plateau' | 'lower' | 'flatten' | 'smooth';
 export type CoverSubTool = CoverToolId;
-export type DistrictBrushMode = 'paint' | 'erase';
-export type UrbanStreetKind = 'avenue' | 'road' | 'alley' | 'canal';
+export type DistrictBrushMode = 'paint' | 'block' | 'erase';
+export type UrbanStreetKind = 'avenue' | 'road' | 'alley' | 'canal' | 'river';
+export type StreetDrawMode = 'smart' | 'freehand';
+export type SingleBuildingPresetKind =
+  | 'rect'
+  | 'l-shape'
+  | 'courtyard'
+  | 'cathedral'
+  | 'tower'
+  | 'market'
+  | 'bank'
+  | 'sawmill';
 
 export type EditorDialogKind =
   | 'newProject'
@@ -915,21 +933,31 @@ export interface EditorSnapshot {
   pathTapered: boolean;
   districtMode: DistrictBrushMode;
   districtPreset: DistrictPresetId;
+  districtBlockType: PolygonBlockType;
+  districtWealthTier: BuildingWealthTier;
+  districtMaterial: BuildingMaterial;
+  districtWingDepthDoc: number;
+  districtAdaptPerimeter: boolean;
   districtDiameterDoc: number;
   districtDensity: number;
   districtBuildingScale: number;
   districtIrregularity: number;
   districtRenderStyle: 'auto' | BuildingRenderStyle;
+  buildingPresetKind: SingleBuildingPresetKind;
   buildingShape: BuildingShape;
   buildingWidthDoc: number;
   buildingHeightDoc: number;
   buildingRotationDeg: number;
   buildingRoofColor: string;
+  buildingWealthTier: BuildingWealthTier;
+  buildingMaterial: BuildingMaterial;
   buildingAutoAlign: boolean;
   buildingRenderStyle: 'auto' | BuildingRenderStyle;
   streetPathKind: UrbanStreetKind;
   streetStrokeWidthDoc: number;
   streetSnapEnabled: boolean;
+  streetDrawMode: StreetDrawMode;
+  streetHugEnabled: boolean;
   streetGridStyle: StreetGridStyle;
   streetGridSpacingDoc: number;
   streetGridAngleDeg: number;
@@ -1003,23 +1031,33 @@ export class EditorStore {
 
   private districtMode: DistrictBrushMode = 'paint';
   private districtPreset: DistrictPresetId = 'residential';
+  private districtBlockType: PolygonBlockType = 'burgage';
+  private districtWealthTier: BuildingWealthTier = 2;
+  private districtMaterial: BuildingMaterial = 'stone';
+  private districtWingDepthDoc = 38;
+  private districtAdaptPerimeter = true;
   private districtDiameterDoc = 110;
   private districtDensity = 0.72;
   private districtBuildingScale = 1.0;
   private districtIrregularity = 0.35;
   private districtRenderStyle: 'auto' | BuildingRenderStyle = 'auto';
 
+  private buildingPresetKind: SingleBuildingPresetKind = 'rect';
   private buildingShape: BuildingShape = 'rect';
   private buildingWidthDoc = 42;
   private buildingHeightDoc = 28;
   private buildingRotationDeg = 0;
   private buildingRoofColor: string;
+  private buildingWealthTier: BuildingWealthTier = 2;
+  private buildingMaterial: BuildingMaterial = 'stone';
   private buildingAutoAlign = true;
   private buildingRenderStyle: 'auto' | BuildingRenderStyle = 'auto';
 
   private streetPathKind: UrbanStreetKind = 'road';
   private streetStrokeWidthDoc = 10;
   private streetSnapEnabled = true;
+  private streetDrawMode: StreetDrawMode = 'smart';
+  private streetHugEnabled = true;
   private streetGridStyle: StreetGridStyle = 'orthogonal';
   private streetGridSpacingDoc = 112;
   private streetGridAngleDeg = 0;
@@ -1401,6 +1439,44 @@ export class EditorStore {
     this.notify();
   }
 
+  setDistrictBlockType(blockType: PolygonBlockType): void {
+    if (this.districtBlockType === blockType) return;
+    this.districtBlockType = blockType;
+    if (blockType === 'sawmill' && this.districtMaterial === 'marble') {
+      this.districtMaterial = 'wood';
+    } else if (blockType === 'bank' && this.districtMaterial === 'wood') {
+      this.districtMaterial = 'stone';
+    }
+    this.notify();
+  }
+
+  setDistrictWealthTier(tier: BuildingWealthTier): void {
+    if (this.districtWealthTier === tier) return;
+    this.districtWealthTier = tier;
+    this.notify();
+  }
+
+  setDistrictMaterial(material: BuildingMaterial): void {
+    if (this.districtMaterial === material) return;
+    this.districtMaterial = material;
+    this.notify();
+  }
+
+  setDistrictWingDepthDoc(depthDoc: number): void {
+    if (!Number.isFinite(depthDoc)) return;
+    const clamped = Math.round(clampNumber(depthDoc, 18, 72));
+    if (clamped === this.districtWingDepthDoc) return;
+    this.districtWingDepthDoc = clamped;
+    this.notify();
+  }
+
+  setDistrictAdaptPerimeter(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.districtAdaptPerimeter === next) return;
+    this.districtAdaptPerimeter = next;
+    this.notify();
+  }
+
   setDistrictDiameterDoc(diameterDoc: number): void {
     if (!Number.isFinite(diameterDoc)) return;
     const clamped = Math.round(clampNumber(diameterDoc, 28, 320));
@@ -1439,24 +1515,86 @@ export class EditorStore {
     this.notify();
   }
 
-  setBuildingShape(shape: BuildingShape): void {
-    if (this.buildingShape === shape) return;
-    this.buildingShape = shape;
-    if (shape === 'tower') {
+  setBuildingPresetKind(preset: SingleBuildingPresetKind): void {
+    this.buildingPresetKind = preset;
+    if (preset === 'bank') {
+      this.buildingShape = 'courtyard';
+      this.buildingWidthDoc = 60;
+      this.buildingHeightDoc = 46;
+      if (this.buildingMaterial === 'wood') this.buildingMaterial = 'stone';
+      this.buildingRoofColor = getMaterialStyle(this.buildingMaterial, this.doc.theme).roofColor;
+      this.notify();
+      return;
+    }
+    if (preset === 'sawmill') {
+      this.buildingShape = 'rect';
+      this.buildingWidthDoc = 46;
+      this.buildingHeightDoc = 26;
+      if (this.buildingMaterial === 'marble') this.buildingMaterial = 'wood';
+      this.buildingRoofColor = getMaterialStyle(this.buildingMaterial, this.doc.theme).roofColor;
+      this.notify();
+      return;
+    }
+    this.buildingShape = preset;
+    if (preset === 'tower') {
       this.buildingWidthDoc = 26;
       this.buildingHeightDoc = 26;
-    } else if (shape === 'cathedral') {
-      this.buildingWidthDoc = 64;
-      this.buildingHeightDoc = 42;
-    } else if (shape === 'courtyard') {
+      this.buildingRoofColor = getMaterialStyle(this.buildingMaterial, this.doc.theme).roofColor;
+    } else if (preset === 'cathedral') {
+      this.buildingWidthDoc = 68;
+      this.buildingHeightDoc = 44;
+      this.buildingRoofColor = getMaterialStyle(this.buildingMaterial, this.doc.theme).roofColor;
+    } else if (preset === 'courtyard') {
       this.buildingWidthDoc = 56;
       this.buildingHeightDoc = 46;
-    } else if (shape === 'market') {
+      this.buildingRoofColor = getWealthTierPalette(this.doc.theme, this.buildingWealthTier).roofColors[0];
+    } else if (preset === 'market') {
       this.buildingWidthDoc = 52;
       this.buildingHeightDoc = 30;
+      this.buildingRoofColor = getMaterialStyle(this.buildingMaterial, this.doc.theme).roofColor;
     } else {
-      this.buildingWidthDoc = 42;
-      this.buildingHeightDoc = 28;
+      const scaleW = this.buildingWealthTier === 1 ? 26 : this.buildingWealthTier === 4 ? 50 : 40;
+      const scaleH = this.buildingWealthTier === 1 ? 18 : this.buildingWealthTier === 4 ? 34 : 26;
+      this.buildingWidthDoc = scaleW;
+      this.buildingHeightDoc = scaleH;
+      this.buildingRoofColor = getWealthTierPalette(this.doc.theme, this.buildingWealthTier).roofColors[0];
+    }
+    this.notify();
+  }
+
+  setBuildingShape(shape: BuildingShape): void {
+    if (shape === 'polygon') return;
+    this.setBuildingPresetKind(shape);
+  }
+
+  setBuildingWealthTier(tier: BuildingWealthTier): void {
+    if (this.buildingWealthTier === tier) return;
+    this.buildingWealthTier = tier;
+    if (
+      this.buildingPresetKind === 'rect' ||
+      this.buildingPresetKind === 'l-shape' ||
+      this.buildingPresetKind === 'courtyard'
+    ) {
+      this.buildingRoofColor = getWealthTierPalette(this.doc.theme, tier).roofColors[0];
+      if (this.buildingPresetKind === 'rect') {
+        this.buildingWidthDoc = tier === 1 ? 26 : tier === 2 ? 36 : tier === 3 ? 44 : 52;
+        this.buildingHeightDoc = tier === 1 ? 18 : tier === 2 ? 24 : tier === 3 ? 30 : 34;
+      }
+    }
+    this.notify();
+  }
+
+  setBuildingMaterial(material: BuildingMaterial): void {
+    if (this.buildingMaterial === material) return;
+    this.buildingMaterial = material;
+    if (
+      this.buildingPresetKind === 'cathedral' ||
+      this.buildingPresetKind === 'tower' ||
+      this.buildingPresetKind === 'market' ||
+      this.buildingPresetKind === 'bank' ||
+      this.buildingPresetKind === 'sawmill'
+    ) {
+      this.buildingRoofColor = getMaterialStyle(material, this.doc.theme).roofColor;
     }
     this.notify();
   }
@@ -1512,9 +1650,24 @@ export class EditorStore {
       this.streetStrokeWidthDoc = 10;
     } else if (kind === 'alley') {
       this.streetStrokeWidthDoc = 5.5;
+    } else if (kind === 'river') {
+      this.streetStrokeWidthDoc = 14;
     } else {
       this.streetStrokeWidthDoc = 18;
     }
+    this.notify();
+  }
+
+  setStreetDrawMode(mode: StreetDrawMode): void {
+    if (this.streetDrawMode === mode) return;
+    this.streetDrawMode = mode;
+    this.notify();
+  }
+
+  setStreetHugEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.streetHugEnabled === next) return;
+    this.streetHugEnabled = next;
     this.notify();
   }
 
@@ -2676,21 +2829,31 @@ export class EditorStore {
       pathTapered: this.pathTapered,
       districtMode: this.districtMode,
       districtPreset: this.districtPreset,
+      districtBlockType: this.districtBlockType,
+      districtWealthTier: this.districtWealthTier,
+      districtMaterial: this.districtMaterial,
+      districtWingDepthDoc: this.districtWingDepthDoc,
+      districtAdaptPerimeter: this.districtAdaptPerimeter,
       districtDiameterDoc: this.districtDiameterDoc,
       districtDensity: this.districtDensity,
       districtBuildingScale: this.districtBuildingScale,
       districtIrregularity: this.districtIrregularity,
       districtRenderStyle: this.districtRenderStyle,
+      buildingPresetKind: this.buildingPresetKind,
       buildingShape: this.buildingShape,
       buildingWidthDoc: this.buildingWidthDoc,
       buildingHeightDoc: this.buildingHeightDoc,
       buildingRotationDeg: this.buildingRotationDeg,
       buildingRoofColor: this.buildingRoofColor,
+      buildingWealthTier: this.buildingWealthTier,
+      buildingMaterial: this.buildingMaterial,
       buildingAutoAlign: this.buildingAutoAlign,
       buildingRenderStyle: this.buildingRenderStyle,
       streetPathKind: this.streetPathKind,
       streetStrokeWidthDoc: this.streetStrokeWidthDoc,
       streetSnapEnabled: this.streetSnapEnabled,
+      streetDrawMode: this.streetDrawMode,
+      streetHugEnabled: this.streetHugEnabled,
       streetGridStyle: this.streetGridStyle,
       streetGridSpacingDoc: this.streetGridSpacingDoc,
       streetGridAngleDeg: this.streetGridAngleDeg,
